@@ -20,9 +20,12 @@ namespace authforge {
 
 /// True unless `code` is a definitive AuthForge verdict. Definitive codes:
 /// revoked, expired, hwid_mismatch, blocked, session_expired,
-/// malformed_request, app_disabled, invalid_app and the SDK-local
-/// signature_mismatch. Everything else (http_error_N, network_error, timeout,
-/// no_credits, rate_limited, unknown codes, ...) is transient.
+/// malformed_request, app_disabled, invalid_app, the self-serve offline
+/// activation refusals (offline_activation_disabled,
+/// offline_activation_requires_perpetual, offline_activation_requires_seats,
+/// offline_activation_limit_reached) and the SDK-local signature_mismatch and
+/// offline_file_rejected. Everything else (http_error_N, network_error,
+/// timeout, no_credits, rate_limited, unknown codes, ...) is transient.
 bool IsTransientErrorCode(const std::string &code);
 
 /// Error thrown by the online APIs and passed to onFailure. For server codes
@@ -174,6 +177,20 @@ VerifyLicenseFileResult VerifyLicenseFile(
 
 /// Parse `YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]` into epoch milliseconds.
 std::optional<long long> ParseIso8601Ms(const std::string &value);
+
+/// Result of AuthForgeClient::ActivateOffline (self-serve offline activation).
+struct OfflineActivationResult {
+  /// The armored `.authforge` text exactly as the server returned it, after
+  /// it passed local verification. This is also what was written to `path`.
+  std::string file;
+  /// Server-suggested file name (`<licenseKey>.authforge`); may be empty.
+  std::string fileName;
+  /// Unique id of the minted file.
+  std::string jti;
+  /// True when this machine already had a file: the server returned the same
+  /// bytes again and charged no credits.
+  bool replay = false;
+};
 
 /// Optional fields for AuthForgeClient::CreateActivationRequest.
 /// machineName is omitted unless includeMachineName is true.
@@ -334,6 +351,34 @@ public:
   /// Details of the offline file the client authenticated with, if any.
   std::optional<OfflineLicense> GetOfflineLicense() const;
 
+  /// Self-serve offline activation: one online call (POST
+  /// /auth/offline/activate) that turns a license key into a lifetime
+  /// `.authforge` file bound to this machine's HWID (the same HWID Login
+  /// sends). Requires the app secret. The app owner is charged 2 credits for
+  /// a new machine; a machine that already had a file gets the same bytes
+  /// back for free (`replay`).
+  ///
+  /// The returned file is verified locally (signature against the configured
+  /// public key(s), app id, HWID) before anything is written. When `path` is
+  /// non-empty the file is written there byte-for-byte and atomically (temp
+  /// file in the same directory, then replace), creating parent directories.
+  /// On success the client is authenticated exactly as after LoginFromFile:
+  /// SessionKind::Offline, variables and GetOfflineLicense() populated, no
+  /// background checks.
+  ///
+  /// Throws std::invalid_argument when licenseKey or the app secret is empty
+  /// (no request is sent). Every other failure throws AuthForgeError
+  /// (code(), isFatal()); nothing is written, the existing file at `path` is
+  /// left untouched and no session is started. Unlike Login this never calls
+  /// onFailure or std::exit. Codes include the server's
+  /// offline_activation_disabled, offline_activation_requires_perpetual,
+  /// offline_activation_requires_seats, offline_activation_limit_reached,
+  /// hwid_mismatch (no free seat), the SDK-local offline_file_rejected
+  /// (what() carries the verifier reason, e.g.
+  /// "offline_file_rejected: bad_signature"), unexpected_response and
+  /// file_write_failed (transient).
+  OfflineActivationResult ActivateOffline(const std::string &licenseKey, const std::string &path = "");
+
 private:
   // Test-only: lets tests/offline_vectors_test.cpp drive the private
   // heartbeat entry point to prove it is a no-op for offline sessions.
@@ -341,6 +386,9 @@ private:
   // Test-only: lets tests/heartbeat_test.cpp install the transport, sleep and
   // nonce seams, seed session state and drive HeartbeatTick directly.
   friend struct HeartbeatTestAccess;
+  // Test-only: lets tests/self_serve_activation_test.cpp install the
+  // transport, sleep and nonce seams for ActivateOffline.
+  friend struct SelfServeActivationTestAccess;
 
   struct HttpResponse {
     bool transportOk = false;
@@ -484,6 +532,11 @@ private:
       "bad_request",
       "malformed_request",
       "system_error",
+      "offline_activation_disabled",
+      "offline_activation_requires_perpetual",
+      "offline_activation_requires_seats",
+      "offline_activation_limit_reached",
+      "offline_file_rejected",
   };
 };
 

@@ -1,7 +1,9 @@
 // Offline license files (`.authforge`) for the AuthForge C++ SDK.
 //
 // See authforge_sdk.h for the format description. Everything in this file is
-// pure and local: no network, no threads. The tiny JSON reader below exists
+// pure and local (no network, no threads), except ActivateOffline, which
+// makes one POST /auth/offline/activate through the client's normal request
+// path and then verifies the returned file locally. The tiny JSON reader below exists
 // because the payload is a small, fully-specified document and the SDK has no
 // JSON dependency; it is only ever run *after* the Ed25519 signature has been
 // verified, so it never parses attacker-controlled bytes.
@@ -14,18 +16,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 #include <sodium.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -803,6 +808,147 @@ void AuthForgeClient::ApplyOfflineLicense(const OfflineLicense &license) {
   authenticated_ = true;
 }
 
+// ---------------------------------------------------------------------------
+// Self-serve offline activation (POST /auth/offline/activate)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[noreturn]] void ThrowFileWriteFailed(const std::string &detail) {
+  throw AuthForgeError("file_write_failed", "file_write_failed: " + detail);
+}
+
+// Writes `contents` to `path` byte-for-byte: a temp file in the same
+// directory, then one atomic replace. Creates parent directories. On any
+// failure the temp file is removed and an existing file at `path` is left
+// exactly as it was.
+void WriteFileAtomically(const std::string &path, const std::string &contents, const std::string &tempTag) {
+  namespace fs = std::filesystem;
+  const fs::path target(path);
+  if (!target.has_filename()) {
+    ThrowFileWriteFailed("not a file path: " + path);
+  }
+  const fs::path parent = target.parent_path();
+  std::error_code ec;
+  if (!parent.empty()) {
+    fs::create_directories(parent, ec);
+    if (ec) {
+      ThrowFileWriteFailed("cannot create directory for " + path + ": " + ec.message());
+    }
+  }
+
+  fs::path temp = target;
+  temp.replace_filename("." + target.filename().string() + "." + tempTag + ".tmp");
+  {
+    std::ofstream out(temp, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out) {
+      ThrowFileWriteFailed("cannot open a temp file next to " + path);
+    }
+    out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    out.flush();
+    const bool written = static_cast<bool>(out);
+    out.close();
+    if (!written || out.fail()) {
+      fs::remove(temp, ec);
+      ThrowFileWriteFailed("cannot write a temp file next to " + path);
+    }
+  }
+
+#ifdef _WIN32
+  const bool replaced =
+      MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+  // Flush the data before the rename so a crash cannot leave an empty file.
+  if (const int fd = ::open(temp.c_str(), O_RDONLY); fd >= 0) {
+    (void)::fsync(fd);
+    (void)::close(fd);
+  }
+  const bool replaced = std::rename(temp.c_str(), target.c_str()) == 0;
+#endif
+  if (!replaced) {
+    fs::remove(temp, ec);
+    ThrowFileWriteFailed("cannot replace " + path);
+  }
+}
+
+} // namespace
+
+OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &licenseKey, const std::string &path) {
+  if (licenseKey.empty()) {
+    throw std::invalid_argument("license_key must be a non-empty string");
+  }
+  if (appSecret_.empty()) {
+    throw std::invalid_argument(
+        "app_secret is required for online APIs; omit it only when using LoginFromFile");
+  }
+
+  OfflineActivationResult result;
+  VerifyLicenseFileResult verified;
+  try {
+    // Same HWID and nonce generator as Login; PostJson applies the same base
+    // URL, timeout and retry policy (rate_limited with a fresh nonce,
+    // one network retry).
+    const std::string body = BuildJsonBody({
+        {"appId", appId_},
+        {"appSecret", appSecret_},
+        {"licenseKey", licenseKey},
+        {"hwid", hwid_},
+        {"nonce", nonce_()},
+    });
+    const std::string response = PostJson("/auth/offline/activate", body);
+
+    JsonValue status;
+    ExtractJsonValue(response, "status", status);
+    if (!IsSuccessStatus(status)) {
+      // Only {"status":"failed","error":"<code>"} is an AuthForge verdict.
+      JsonValue error;
+      ExtractJsonValue(response, "error", error);
+      const bool failedStatus = status.exists && status.isString && ToLower(Trim(status.value)) == "failed";
+      const bool hasError = error.exists && error.isString && !Trim(error.value).empty();
+      if (!failedStatus || !hasError) {
+        throw AuthForgeError(
+            "unexpected_response",
+            "unexpected_response: status=" + (status.exists ? status.value : std::string("<missing>")) +
+                " error=" + (error.exists ? error.value : std::string("<missing>")));
+      }
+      throw AuthForgeError(ExtractServerError(response));
+    }
+
+    JsonValue file;
+    ExtractJsonValue(response, "file", file);
+    if (!file.exists || !file.isString || file.value.empty()) {
+      throw AuthForgeError("unexpected_response", "unexpected_response: success response without a file");
+    }
+    result.file = file.value;
+    result.fileName = ExtractJsonString(response, "fileName").value_or("");
+    result.jti = ExtractJsonString(response, "jti").value_or("");
+    JsonValue replay;
+    ExtractJsonValue(response, "replay", replay);
+    result.replay = replay.exists && !replay.isString && ToLower(Trim(replay.value)) == "true";
+
+    // Verify before writing anything. The verifier's reason (bad_signature,
+    // hwid_mismatch, wrong_app, ...) goes in the message only: the server's
+    // own hwid_mismatch code means "no free seat", a different failure.
+    verified = authforge::VerifyLicenseFile(result.file, appId_, publicKeys_, hwid_, 0);
+    if (!verified.ok) {
+      throw AuthForgeError("offline_file_rejected", "offline_file_rejected: " + verified.error);
+    }
+
+    if (!path.empty()) {
+      WriteFileAtomically(path, result.file, GenerateNonceHex32());
+    }
+  } catch (const AuthForgeError &) {
+    throw;
+  } catch (const std::exception &exc) {
+    throw AuthForgeError("unknown_error", std::string("unknown_error: ") + exc.what());
+  } catch (...) {
+    throw AuthForgeError("unknown_error");
+  }
+
+  ApplyOfflineLicense(verified.license);
+  return result;
+}
+
 namespace {
 
 constexpr int kArmorLineWidth = 64;
@@ -814,7 +960,7 @@ constexpr int kMaxRequestLicenseKey = 64;
 constexpr const char *kActivationRequestTyp = "authforge-activation-request";
 constexpr const char *kBeginActivationRequest = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
 constexpr const char *kEndActivationRequest = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-constexpr const char *kActivationRequestSdkTag = "cpp/1.4.1";
+constexpr const char *kActivationRequestSdkTag = "cpp/1.5.0";
 
 std::string ClipRequestField(const std::string &value, int max) {
   if (static_cast<int>(value.size()) <= max) {

@@ -23,6 +23,7 @@ Everything in this list ships in `authforge_sdk.h` / `authforge_sdk.cpp` today:
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `maxHwidSlots` / `hwidCount` are surfaced on the validate result. A shared (unlimited-seat) key skips per-device binding.
 - **Grace period by default, online check-ins on demand** (see [Grace period and online check-ins](#grace-period-and-online-check-ins)).
 - **Offline license files (`.authforge`)**: `LoginFromFile()` / `VerifyLicenseFile()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
+- **Self-serve offline activation**: `ActivateOffline(key, path)` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, verifies it locally and writes it atomically (see [Self-serve offline activation](#self-serve-offline-activation)).
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration control** (`ttlSeconds`) with server-side clamping to `[3600, 604800]`.
 - **App variables / license variables** for feature flags and tiered licensing.
@@ -146,6 +147,7 @@ string (`"NEW,PREVIOUS"`) works too, for env-var convenience.
 - **One `Login()` or `ValidateLicense()` call = 1 credit** (one `/auth/validate` debit each).
 - **10 online check-ins on the same session = 1 credit** (debited on every 10th successful heartbeat).
 - The default grace period policy costs nothing after activation: no network calls are made until the next activation.
+- **1 new offline activation (`ActivateOffline()`) = 2 credits**, charged to the app owner. Re-activating the same machine is free.
 
 A desktop app with online check-ins running 6h/day at a 15-minute interval burns ~3-4 credits/day. `/auth/heartbeat` is limited to 6 requests/minute per license key, so keep intervals at 10 seconds or higher and choose cadence based on revocation speed needs (revocations always land on the **next** check-in).
 
@@ -157,6 +159,7 @@ A desktop app with online check-ins running 6h/day at a 15-minute interval burns
 | `ValidateLicense(const std::string&)` | `ValidateLicenseResult` | Same `/auth/validate` + signatures as `Login`; does not persist session or start background checks; **never** calls `onFailure` or `std::exit`; inspect `valid` / `errorCode` |
 | `SelfBan(...)` | `bool` | Requests `/auth/selfban` to blacklist HWID/IP and optionally revoke (session-authenticated only) |
 | `LoginFromFile(const std::string&)` | `bool` | Authorizes from an offline `.authforge` file (path or text) with no network; never starts background checks; failures go to `onFailure("offline_login_failed", …)` |
+| `ActivateOffline(const std::string& licenseKey, const std::string& path = "")` | `OfflineActivationResult` | Self-serve offline activation: one call to `/auth/offline/activate`, verifies the returned `.authforge` file, writes it atomically to `path` (when given) and starts an offline session as `LoginFromFile` does. Needs the app secret. Throws `authforge::AuthForgeError` on failure; never calls `onFailure` or `std::exit` |
 | `VerifyLicenseFile(const std::string&, long long nowEpochMs = 0)` | `VerifyLicenseFileResult` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
 | `GetOfflineLicense()` | `std::optional<OfflineLicense>` | Metadata of the offline file in use (`jti`, `expiresAt`, `hwidPolicy`, …) |
 | `GetSessionKind()` | `SessionKind` | `SessionKind::Online`, `SessionKind::Offline`, or `SessionKind::None` when logged out |
@@ -212,6 +215,61 @@ Collect the HWID from the same SDK build that will load the file: fingerprints a
 
 File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors and `tests/offline_vectors_test.cpp` (build with `-DAUTHFORGE_BUILD_TESTS=ON`, run with `ctest`).
 
+## Self-serve offline activation
+
+A separate mode for apps sold as a one-time purchase: the end user types the license key once, the app makes **one online call**, and from then on runs from a lifetime `.authforge` file with no network calls. The operator enables it per app (`offlineSelfServe`), and it only works for perpetual, seat-limited licenses.
+
+- **Needs the App Secret**, unlike air-gapped builds (which still pass `""` and use operator-minted files).
+- **2 credits per new machine**, charged to the app owner. The same machine activating again (reinstall, deleted file) gets the identical file back for **free**.
+- A license can produce files for at most `maxHwidSlots` machines, ever. HWID resets do not free those slots; the vendor can release a machine from the dashboard.
+- **A refund, chargeback or revoke cannot reach files already issued.** The license is revoked online, but a lifetime file keeps working.
+
+```cpp
+const std::string licensePath = "license.authforge";
+
+authforge::AuthForgeClient client("YOUR_APP_ID", "YOUR_APP_SECRET", "YOUR_PUBLIC_KEY",
+                                  authforge::OnlineHeartbeat::Off, 900,
+                                  authforge::AuthForgeClient::kDefaultApiBaseUrl,
+                                  onFailure);
+
+// 1. Use the file if this machine already has one. No network, no credits.
+if (!(std::filesystem::exists(licensePath) && client.LoginFromFile(licensePath))) {
+  // 2. No file, or it no longer matches this machine: ask for the key once.
+  const std::string key = PromptForKey();
+  try {
+    client.ActivateOffline(key, licensePath); // verifies, writes the file, starts an offline session
+  } catch (const authforge::AuthForgeError &e) {
+    if (e.code() == "offline_activation_limit_reached") {
+      ShowError("This license is active on its maximum number of machines. Please contact the vendor.");
+    } else if (e.code() == "hwid_mismatch") {
+      ShowError("No free seat on this license for this machine.");
+    } else if (e.isTransient()) {
+      ShowError("Could not activate right now (" + e.code() + "). Check your connection and try again.");
+    } else {
+      ShowError("Activation refused: " + e.code());
+    }
+    return 1;
+  }
+}
+// Authenticated: GetSessionKind() == SessionKind::Offline, variables available, no background checks.
+```
+
+`ActivateOffline(licenseKey, path = "")` returns an `OfflineActivationResult` (`file`, `fileName`, `jti`, `replay`); `replay` is `true` when the server returned this machine's existing file without charging. The SDK sends the same HWID and nonce generator as `Login()`, uses the same retry policy, and verifies the returned file (signature against your public key(s), app id, this machine's HWID) **before** writing anything. With a non-empty `path` the file is written byte-for-byte through a temp file in the same directory and an atomic replace, creating parent directories; with an empty `path` nothing is written and `result.file` holds the text.
+
+An empty license key or a missing App Secret throws `std::invalid_argument` without sending a request. Every other failure throws `authforge::AuthForgeError`; nothing is written, an existing file at `path` is left untouched, an existing session is not touched and the client is not authenticated. It never calls `onFailure` or `std::exit`.
+
+| Code | Class | Meaning |
+|---|---|---|
+| `offline_activation_disabled` | definitive | The app has not enabled self-serve activation |
+| `offline_activation_requires_perpetual` | definitive | The license has an expiry; only perpetual licenses can self-serve |
+| `offline_activation_requires_seats` | definitive | Unlimited-seat (shared) keys cannot self-serve |
+| `offline_activation_limit_reached` | definitive | Every machine slot on the license is used; tell the user to contact the vendor |
+| `hwid_mismatch` | definitive | No free seat for this machine |
+| `offline_file_rejected` | definitive | The returned file failed local verification; `what()` carries the reason (`offline_file_rejected: bad_signature`, `hwid_mismatch`, `wrong_app`, ...) |
+| `file_write_failed` | transient | Writing `path` failed (permissions, disk); the client is not authenticated. Retrying is free for the same machine |
+| `unexpected_response` | transient | Malformed response (for example a success without a file) |
+| others | as in [Failure Handling](#failure-handling) | `invalid_key`, `revoked`, `no_credits`, `rate_limited`, `network_error`, ... |
+
 ## Migrating from heartbeatMode
 
 Earlier versions took a `std::string heartbeatMode` (`"LOCAL"` or `"SERVER"`) as the 4th constructor parameter. That parameter is replaced by `authforge::OnlineHeartbeat`:
@@ -240,11 +298,11 @@ If authentication fails, the SDK calls your `onFailure` callback if one is provi
 
 **`ValidateLicense()`** always returns a `ValidateLicenseResult` and does not invoke `onFailure` or exit the process.
 
-`Login()`, `SelfBan()` and background checks pass an `authforge::AuthForgeError` as `exc`, with `code()`, `isTransient()` and `isFatal()`. For server codes `exc->what()` equals the code. A non-2xx response with a JSON body yields the server's clean code on both login and check-ins (`what()` is `invalid_key`, not `http_error_401: {...}`); only non-JSON error pages become `http_error_<status>`. `authforge::IsTransientErrorCode(code)` exposes the same classification.
+`Login()`, `SelfBan()` and background checks pass an `authforge::AuthForgeError` as `exc`, with `code()`, `isTransient()` and `isFatal()`. For server codes `exc->what()` equals the code. A non-2xx response with a JSON body yields the server's clean code on both login and check-ins (`what()` is `invalid_key`, not `http_error_401: {...}`); only non-JSON error pages become `http_error_<status>`. `authforge::IsTransientErrorCode(code)` exposes the same classification. `ActivateOffline()` throws the same `authforge::AuthForgeError` to its caller instead of calling `onFailure`.
 
 | Class | Codes | Background check (`heartbeat_failed`) |
 |---|---|---|
-| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` | The session is cleared (`Logout()`) before `onFailure` runs, so `IsAuthenticated()` is `false`; check-ins stop |
+| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch`, and for `ActivateOffline()`: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected` | The session is cleared (`Logout()`) before `onFailure` runs, so `IsAuthenticated()` is `false`; check-ins stop |
 | Transient | Everything else: `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `replay_detected`, `unexpected_response`, `http_error_<status>`, `invalid_json_response`, `response_not_json_object`, `network_error`, `timeout`, and any unknown code | The session is kept, `onFailure` runs, and check-ins continue at the next interval |
 
 - A transient failure after the session's signed TTL has passed is reported as `session_expired` (definitive). The grace period check also ends with `session_expired`.
@@ -329,7 +387,7 @@ client.SelfBan("", "", false, true, true);
 
 ## Test Vectors
 
-The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `tests/heartbeat_test.cpp` covers the heartbeat failure contract (classification, retries, session clearing, callback thread safety) against a fake transport. Run both with:
+The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `tests/heartbeat_test.cpp` covers the heartbeat failure contract (classification, retries, session clearing, callback thread safety) against a fake transport. `tests/self_serve_activation_test.cpp` runs `self_serve_activation_vectors.json` (the cross-SDK suite for `ActivateOffline()`) against a fake transport. Run them all with:
 
 ```bash
 cmake -S . -B build -DAUTHFORGE_BUILD_TESTS=ON

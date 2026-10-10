@@ -160,7 +160,12 @@ bool IsTransientErrorCode(const std::string &code) {
       "malformed_request",
       "app_disabled",
       "invalid_app",
+      "offline_activation_disabled",
+      "offline_activation_requires_perpetual",
+      "offline_activation_requires_seats",
+      "offline_activation_limit_reached",
       "signature_mismatch",
+      "offline_file_rejected",
   };
   return kDefinitiveErrorCodes.find(code) == kDefinitiveErrorCodes.end();
 }

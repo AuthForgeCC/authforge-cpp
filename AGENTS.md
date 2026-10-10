@@ -9,6 +9,8 @@ AuthForge is a license key validation service. Your app activates a license key 
 
 There is also a **separate** mode for machines that can never reach the internet: **offline license files (`.authforge`)**. The operator mints a signed file in the AuthForge cloud; `LoginFromFile()` verifies it locally with the app public key and the machine HWID, with zero network calls. Do not ship the App Secret in those builds (pass `""`). Only use it when the user explicitly asks for air-gapped / offline-file licensing. The default integration is always online `Login()` + grace period. To collect the HWID for a bound file, write an **activation request** (`.authforge-request`) with `CreateActivationRequest`. It is not a license, is not signed, and does not mint anything. Prefer it over printing the raw HWID.
 
+A third, also **separate** mode is **self-serve offline activation**: `ActivateOffline(key, path)` makes **one** online call (`POST /auth/offline/activate`) that turns a license key into a lifetime, HWID-bound `.authforge` file, verifies it locally, writes it atomically and starts an offline session. From then on the app runs from the file with `LoginFromFile()` and no network. Unlike air-gapped builds it **needs the App Secret** (air-gapped builds still ship with `""` and use operator-minted files). The operator must enable it for the app, and it only works for perpetual, seat-limited licenses. Only use it when the user asks for one-time-purchase / activate-once-then-offline licensing.
+
 ## Installation
 
 Add `authforge_sdk.h` and `authforge_sdk.cpp` to your project, or consume the library via CMake `find_package` after installing from source (see README). Requires C++17, **libsodium**, OpenSSL, and libcurl.
@@ -100,6 +102,7 @@ The old string-mode constructors still work and behave exactly as before, but th
 - Online check-ins cost **1 credit per 10 successful calls** (billed on every 10th heartbeat).
 - The default grace period policy makes no network calls after activation and costs nothing until the next activation.
 - **1 offline file mint = 1 credit** (charged to the operator when the file is minted). `LoginFromFile()` / `VerifyLicenseFile()` cost nothing.
+- **1 new offline activation = 2 credits; re-activating the same machine is free** (`ActivateOffline()`, charged to the app owner).
 - Keep the check-in interval at or above 10 seconds. `/auth/heartbeat` is limited to 6 requests/minute per license key; cost still scales with how many check-ins you send.
 - Revocations take effect on the **next** check-in regardless of interval.
 
@@ -110,6 +113,7 @@ The old string-mode constructors still work and behave exactly as before, but th
 | `Login(const std::string&)` | `bool` | Activates the license online and starts the background check loop |
 | `ValidateLicense(const std::string&)` | `ValidateLicenseResult` | Same validate + signatures; no session/background checks; **never** calls `onFailure` or `std::exit` |
 | `LoginFromFile(const std::string&)` | `bool` | Offline mode: verifies a `.authforge` file locally (no network), authenticates the client, never starts background checks. Failures -> `onFailure("offline_login_failed", &exc)` (`exc.what()` = code) + `false`; never `std::exit` |
+| `ActivateOffline(const std::string& licenseKey, const std::string& path = "")` | `OfflineActivationResult` | Self-serve offline activation: one online call, verifies the returned file, writes it atomically to `path` (if non-empty), then authenticates exactly like `LoginFromFile`. Needs the App Secret. Throws `authforge::AuthForgeError` on failure (`std::invalid_argument` for an empty key or missing secret, before any request); never calls `onFailure` or `std::exit` |
 | `VerifyLicenseFile(const std::string&, long long nowEpochMs = 0)` | `VerifyLicenseFileResult` | Same offline checks without changing client state |
 | `GetOfflineLicense()` | `std::optional<OfflineLicense>` | `jti`, `expiresAt`, `hwidPolicy`, … of the offline file in use |
 | `GetSessionKind()` | `SessionKind` | `SessionKind::Online`, `SessionKind::Offline`, or `SessionKind::None` when logged out |
@@ -123,7 +127,7 @@ The old string-mode constructors still work and behave exactly as before, but th
 
 ## Error codes the server can return
 
-Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits, demo_quota_exceeded, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error. Unknown snake_case codes are passed through unchanged.
+Full set: invalid_app, invalid_key, expired, revoked, hwid_mismatch, no_credits, demo_quota_exceeded, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error, and from `/auth/offline/activate`: offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unknown snake_case codes are passed through unchanged.
 
 Non-2xx responses with a JSON body surface the clean code on both `Login` and check-ins (`exc->what()` is `invalid_key`, not `http_error_401: {...}`). Only non-JSON error pages become `http_error_<status>`.
 
@@ -169,13 +173,38 @@ if (!client.LoginFromFile("license.authforge")) {
 
 Offline file error codes (in check order): `bad_armor`, `bad_signature`, `unsupported_version`, `malformed_payload`, `wrong_app`, `expired`, `hwid_mismatch`.
 
+### Self-serve offline activation (activate once, then offline forever; only when asked)
+
+```cpp
+// Needs the App Secret (this is an online call), unlike air-gapped builds.
+if (!(std::filesystem::exists(licensePath) && client.LoginFromFile(licensePath))) {
+  const std::string key = PromptForKey(); // your UI
+  try {
+    client.ActivateOffline(key, licensePath); // verifies, writes atomically, starts an offline session
+  } catch (const authforge::AuthForgeError &e) {
+    if (e.code() == "offline_activation_limit_reached") {
+      ShowError("This license is on its maximum number of machines. Please contact the vendor.");
+    } else {
+      ShowError("Activation failed: " + e.code()); // e.isTransient(): offer a retry
+    }
+    return 1;
+  }
+}
+```
+
+- Costs 2 credits per **new** machine (charged to the app owner); the same machine re-activating gets the identical file back for free.
+- Definitive codes: `offline_activation_disabled` (app has not opted in), `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached` (contact the vendor; HWID resets do not free machine slots), `hwid_mismatch` (no free seat), `offline_file_rejected` (the returned file failed local verification; `what()` carries the verifier reason).
+- Transient: `file_write_failed` (could not write `path`), `unexpected_response`, `no_credits`, `rate_limited`, `invalid_key`, network errors, ...
+- On failure nothing is written, an existing file at `path` is untouched, and the client is not authenticated.
+- A refund or revoke disables the license online but **cannot reach files already issued**.
+
 ### Failure handling
 
 `onFailure(reason, exc)` receives `reason` = `login_failed`, `heartbeat_failed`, `selfban_failed` or `offline_login_failed`. There is no `network_error` reason: network failures arrive as `heartbeat_failed` / `login_failed` with code `network_error` or `timeout`. For online APIs `exc` is an `authforge::AuthForgeError` with `code()`, `isTransient()` and `isFatal()`; for server codes `exc->what()` equals the code. `authforge::IsTransientErrorCode(code)` gives the same classification.
 
 | Class | Codes | Background check behavior |
 |-------|-------|---------------------------|
-| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch` | Session cleared (`Logout()`) before `onFailure`; `IsAuthenticated()` is `false`; check-ins stop |
+| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch`, plus (from `ActivateOffline()` only) `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected` | Session cleared (`Logout()`) before `onFailure`; `IsAuthenticated()` is `false`; check-ins stop |
 | Transient | Everything else, including `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `unexpected_response`, `http_error_<status>`, `network_error`, `timeout` and unknown codes | Session kept; `onFailure` runs; check-ins continue |
 
 - A transient failure after the signed session TTL is reported as `session_expired` (definitive).
@@ -198,7 +227,8 @@ Thread safety: background `onFailure` calls run on the heartbeat thread with no 
 ## Do NOT
 
 - Do not hardcode the app secret as a plain string literal in source; use environment variables or encrypted config
-- Do not embed the App Secret in air-gapped / `LoginFromFile()` builds; pass `""`; verification only needs app id + public key
+- Do not embed the App Secret in air-gapped / `LoginFromFile()` builds; pass `""`; verification only needs app id + public key (self-serve `ActivateOffline()` is the exception: it is an online call and needs the secret)
+- Do not call `ActivateOffline()` on every launch; try `LoginFromFile()` first and activate only when there is no valid file
 - Do not omit `onFailure`; without it, transient check-in failures only print a stderr warning, but definitive ones (and a failed `Login`) call `std::exit(1)` without your cleanup
 - Do not call `std::exit` from `onFailure` as the normal shutdown path; set a `std::atomic<bool>` (or post to the UI thread) so the main thread can save work and exit cleanly
 - Do not call `Login` on every app action; call once at startup, the background checks handle the rest

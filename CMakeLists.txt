@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AuthForgeCPPSDK VERSION 1.4.1 LANGUAGES CXX)
+project(AuthForgeCPPSDK VERSION 1.5.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -91,5 +91,18 @@ if(AUTHFORGE_BUILD_TESTS)
   add_test(
     NAME heartbeat
     COMMAND heartbeat_test "${CMAKE_CURRENT_SOURCE_DIR}/test_vectors.json"
+  )
+
+  # Same layout again: self-serve offline activation (ActivateOffline) against
+  # the shared vectors with a fake transport.
+  add_executable(self_serve_activation_test tests/self_serve_activation_test.cpp authforge_sdk.cpp)
+  target_include_directories(self_serve_activation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
+  target_link_libraries(self_serve_activation_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
+  if(WIN32)
+    target_link_libraries(self_serve_activation_test PRIVATE iphlpapi ws2_32)
+  endif()
+  add_test(
+    NAME self_serve_activation
+    COMMAND self_serve_activation_test "${CMAKE_CURRENT_SOURCE_DIR}/self_serve_activation_vectors.json"
   )
 endif()

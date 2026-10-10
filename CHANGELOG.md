@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.0
+
+### Features
+
+- **Self-serve offline activation.** New `AuthForgeClient::ActivateOffline(licenseKey, path = "")` makes one call to `POST /auth/offline/activate` (same HWID, nonce generator, base URL, timeout and retry policy as `Login`), verifies the returned lifetime `.authforge` file locally (signature, app id, HWID) before writing anything, writes it byte-for-byte and atomically to `path` when given (temp file + replace, parent directories created), and authenticates the client exactly as `LoginFromFile` does (offline session, variables, `GetOfflineLicense()`, no background checks). Returns `OfflineActivationResult` (`file`, `fileName`, `jti`, `replay`). Needs the App Secret. Billing: 2 credits per new machine, charged to the app owner; re-activating the same machine is free.
+- Failures throw `authforge::AuthForgeError` (never `onFailure`, never `std::exit`); an empty key or missing App Secret throws `std::invalid_argument` before any request. A failure writes nothing, leaves an existing file at `path` untouched and does not touch the current session.
+- New definitive codes: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached` (server) and `offline_file_rejected` (SDK-local; `what()` carries the verifier reason, e.g. `offline_file_rejected: bad_signature`). New transient SDK-local code `file_write_failed`. A success response without a file is `unexpected_response`.
+- **ABI change.** A new public method and struct; rebuild everything that includes `authforge_sdk.h`.
+
+### Tests
+
+- `tests/self_serve_activation_test.cpp` runs the shared `self_serve_activation_vectors.json` through a fake transport (ctest `self_serve_activation`).
+
 ## 1.4.1
 
 ### Fixes
