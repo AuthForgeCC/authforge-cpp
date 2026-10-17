@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 (unreleased)
+
+### Breaking
+
+- **HWID v2: the HWID is derived from the OS machine id.** `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` as lowercase hex, where `machineId` is the trimmed, lowercased OS id: macOS `IOPlatformUUID` (from `/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice`, 2 s timeout), Linux `/etc/machine-id` then `/var/lib/dbus/machine-id`, Windows `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (64-bit registry view via `RegGetValueA` with `RRF_SUBKEY_WOW6464KEY`, also from 32-bit builds). The previous MAC + CPU + disk serial fingerprint changed whenever the first network interface changed (macOS rotates private Wi-Fi addresses per network); it is kept unchanged only as a fallback, as `legacy:<old fingerprint>`, when no valid OS id can be read.
+- **Every bound HWID changes once on upgrade.** Online, a device rebinds into a free HWID slot, or the license needs an HWID reset. Offline `.authforge` files bound to a pre-2.0 HWID fail with `hwid_mismatch` and must be re-issued (collect the new HWID with `CreateActivationRequest()`).
+- HWIDs are now identical across all AuthForge SDKs for the same app id and machine, and different between apps on the same machine. Containers without a unique `/etc/machine-id` should pass `hwidOverride`.
+- `hwidOverride` behaves as before.
+- **ABI change.** New private members of `AuthForgeClient`; rebuild everything that includes `authforge_sdk.h`. Windows builds link `advapi32` (linked by default with MSVC; added to the CMake targets for MinGW).
+
+### Tests
+
+- `tests/hwid_vectors_test.cpp` checks every case in the cross-SDK `hwid_vectors.json` (`hwid`, `normalize`, `ioreg`, `regQuery`) plus, on macOS only, that the live HWID is stable and equals the value derived from the real `ioreg` output (ctest `hwid_vectors`).
+
 ## 1.5.0
 
 ### Features

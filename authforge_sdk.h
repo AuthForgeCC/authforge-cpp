@@ -389,6 +389,8 @@ private:
   // Test-only: lets tests/self_serve_activation_test.cpp install the
   // transport, sleep and nonce seams for ActivateOffline.
   friend struct SelfServeActivationTestAccess;
+  // Test-only: lets tests/hwid_vectors_test.cpp reach the HWID v2 helpers.
+  friend struct HwidTestAccess;
 
   struct HttpResponse {
     bool transportOk = false;
@@ -441,7 +443,28 @@ private:
   std::string ExtractServerError(const std::string &responseJson) const;
   void Fail(const std::string &reason, const std::exception *exc = nullptr) const noexcept;
 
+  // HWID v2: sha256("authforge-hwid-v2|" + appId + "|" + machineId) where
+  // machineId is the normalized OS machine id (macOS IOPlatformUUID, Linux
+  // /etc/machine-id, Windows MachineGuid) or "legacy:" + the legacy
+  // fingerprint when none can be read. Identical across every AuthForge SDK;
+  // pinned by hwid_vectors.json. Never throws.
   std::string ComputeHwid() const;
+  /// First valid OS machine id, normalized; std::nullopt when none.
+  static std::optional<std::string> ReadOsMachineId() noexcept;
+  /// sha256 hex of "authforge-hwid-v2|" + appId + "|" + machineId (machineId as given).
+  static std::string HwidFromMachineId(const std::string &appId, const std::string &machineId);
+  /// Trim ASCII whitespace and lowercase; std::nullopt unless 8..128 chars of
+  /// [0-9a-f-] with at least one char other than '0' and '-'.
+  static std::optional<std::string> NormalizeMachineId(const std::string &raw);
+  /// First match of "IOPlatformUUID"\s*=\s*"([^"]+)" in ioreg output.
+  static std::optional<std::string> ParseIoregPlatformUuid(const std::string &output);
+  /// MachineGuid REG_SZ value from `reg.exe query ... /v MachineGuid` output.
+  static std::optional<std::string> ParseRegQueryMachineGuid(const std::string &output);
+
+  // Legacy (pre-2.0) fingerprint: sha256 of MAC, CPU and disk serial. Kept
+  // byte-for-byte unchanged; only used as the HWID v2 fallback when no OS
+  // machine id is available.
+  std::string ComputeLegacyFingerprint() const;
   std::string SafeMacAddress() const;
   std::string SafeCpuInfo() const;
   std::string SafeDiskSerial() const;

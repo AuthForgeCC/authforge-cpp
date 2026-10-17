@@ -28,7 +28,7 @@ target_link_libraries(authforge_sdk PUBLIC OpenSSL::Crypto CURL::libcurl Threads
 target_link_libraries(authforge_sdk PRIVATE ${SODIUM_LIBRARY})
 
 if(WIN32)
-  target_link_libraries(authforge_sdk PRIVATE iphlpapi ws2_32)
+  target_link_libraries(authforge_sdk PRIVATE iphlpapi ws2_32 advapi32)
 endif()
 
 install(
@@ -73,7 +73,7 @@ if(AUTHFORGE_BUILD_TESTS)
   target_include_directories(offline_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
   target_link_libraries(offline_vectors_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
   if(WIN32)
-    target_link_libraries(offline_vectors_test PRIVATE iphlpapi ws2_32)
+    target_link_libraries(offline_vectors_test PRIVATE iphlpapi ws2_32 advapi32)
   endif()
   add_test(
     NAME offline_license_vectors
@@ -86,7 +86,7 @@ if(AUTHFORGE_BUILD_TESTS)
   target_include_directories(heartbeat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
   target_link_libraries(heartbeat_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
   if(WIN32)
-    target_link_libraries(heartbeat_test PRIVATE iphlpapi ws2_32)
+    target_link_libraries(heartbeat_test PRIVATE iphlpapi ws2_32 advapi32)
   endif()
   add_test(
     NAME heartbeat
@@ -99,10 +99,23 @@ if(AUTHFORGE_BUILD_TESTS)
   target_include_directories(self_serve_activation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
   target_link_libraries(self_serve_activation_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
   if(WIN32)
-    target_link_libraries(self_serve_activation_test PRIVATE iphlpapi ws2_32)
+    target_link_libraries(self_serve_activation_test PRIVATE iphlpapi ws2_32 advapi32)
   endif()
   add_test(
     NAME self_serve_activation
     COMMAND self_serve_activation_test "${CMAKE_CURRENT_SOURCE_DIR}/self_serve_activation_vectors.json"
+  )
+
+  # Same layout again: HWID v2 conformance against the shared hwid_vectors.json
+  # plus a macOS-only live check against the real ioreg output.
+  add_executable(hwid_vectors_test tests/hwid_vectors_test.cpp authforge_sdk.cpp)
+  target_include_directories(hwid_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
+  target_link_libraries(hwid_vectors_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
+  if(WIN32)
+    target_link_libraries(hwid_vectors_test PRIVATE iphlpapi ws2_32 advapi32)
+  endif()
+  add_test(
+    NAME hwid_vectors
+    COMMAND hwid_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/hwid_vectors.json"
   )
 endif()

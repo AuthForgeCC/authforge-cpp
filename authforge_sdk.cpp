@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include <windows.h>
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -43,6 +45,19 @@
 #if defined(__APPLE__)
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#endif
+
+#ifdef _WIN32
+#ifndef RRF_SUBKEY_WOW6464KEY
+#define RRF_SUBKEY_WOW6464KEY 0x00010000
+#endif
 #endif
 
 namespace authforge {
@@ -1117,7 +1132,257 @@ std::optional<std::string> AuthForgeClient::GetLicenseVariablesJson() const {
   return licenseVariablesJson_;
 }
 
+namespace {
+
+constexpr const char *kHwidV2Prefix = "authforge-hwid-v2|";
+
+bool IsMachineIdTrimChar(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+// Matches the character class of \s in the cross-SDK ioreg regex (ASCII).
+bool IsRegexSpace(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+#if defined(__APPLE__)
+// Runs /usr/sbin/ioreg directly (no shell) and returns its full stdout, or
+// std::nullopt on spawn failure, a 2 s timeout or a non-zero exit.
+std::optional<std::string> RunIoregPlatformExpert() {
+  int fds[2];
+  if (pipe(fds) != 0) {
+    return std::nullopt;
+  }
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return std::nullopt;
+  }
+  posix_spawn_file_actions_addclose(&actions, fds[0]);
+  posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+  posix_spawn_file_actions_addclose(&actions, fds[1]);
+  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+  char arg0[] = "/usr/sbin/ioreg";
+  char arg1[] = "-rd1";
+  char arg2[] = "-c";
+  char arg3[] = "IOPlatformExpertDevice";
+  char *argv[] = {arg0, arg1, arg2, arg3, nullptr};
+  pid_t pid = 0;
+  const int spawnRc = posix_spawn(&pid, arg0, &actions, nullptr, argv, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(fds[1]);
+  if (spawnRc != 0) {
+    close(fds[0]);
+    return std::nullopt;
+  }
+
+  std::string output;
+  bool timedOut = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  std::array<char, 4096> buffer{};
+  for (;;) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remaining <= 0) {
+      timedOut = true;
+      break;
+    }
+    struct pollfd pfd{};
+    pfd.fd = fds[0];
+    pfd.events = POLLIN;
+    const int ready = poll(&pfd, 1, static_cast<int>(remaining));
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      timedOut = true;
+      break;
+    }
+    if (ready == 0) {
+      timedOut = true;
+      break;
+    }
+    const ssize_t n = read(fds[0], buffer.data(), buffer.size());
+    if (n > 0) {
+      output.append(buffer.data(), static_cast<std::size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      timedOut = true;
+      break;
+    }
+  }
+  close(fds[0]);
+  if (timedOut) {
+    kill(pid, SIGKILL);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (timedOut || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return std::nullopt;
+  }
+  return output;
+}
+#endif
+
+} // namespace
+
+std::string AuthForgeClient::HwidFromMachineId(const std::string &appId, const std::string &machineId) {
+  return Sha256Hex(std::string(kHwidV2Prefix) + appId + "|" + machineId);
+}
+
+std::optional<std::string> AuthForgeClient::NormalizeMachineId(const std::string &raw) {
+  std::size_t begin = 0;
+  std::size_t end = raw.size();
+  while (begin < end && IsMachineIdTrimChar(raw[begin])) {
+    ++begin;
+  }
+  while (end > begin && IsMachineIdTrimChar(raw[end - 1])) {
+    --end;
+  }
+  std::string value = raw.substr(begin, end - begin);
+  if (value.size() < 8 || value.size() > 128) {
+    return std::nullopt;
+  }
+  bool meaningful = false;
+  for (char &ch : value) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    if (!hex && ch != '-') {
+      return std::nullopt;
+    }
+    if (ch != '0' && ch != '-') {
+      meaningful = true;
+    }
+  }
+  if (!meaningful) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::optional<std::string> AuthForgeClient::ParseIoregPlatformUuid(const std::string &output) {
+  // Hand-rolled equivalent of the first match of "IOPlatformUUID"\s*=\s*"([^"]+)".
+  static const std::string kKey = "\"IOPlatformUUID\"";
+  std::size_t searchFrom = 0;
+  while (true) {
+    const std::size_t keyPos = output.find(kKey, searchFrom);
+    if (keyPos == std::string::npos) {
+      return std::nullopt;
+    }
+    searchFrom = keyPos + 1;
+    std::size_t i = keyPos + kKey.size();
+    while (i < output.size() && IsRegexSpace(output[i])) {
+      ++i;
+    }
+    if (i >= output.size() || output[i] != '=') {
+      continue;
+    }
+    ++i;
+    while (i < output.size() && IsRegexSpace(output[i])) {
+      ++i;
+    }
+    if (i >= output.size() || output[i] != '"') {
+      continue;
+    }
+    ++i;
+    const std::size_t close = output.find('"', i);
+    if (close == std::string::npos || close == i) {
+      continue;
+    }
+    return output.substr(i, close - i);
+  }
+}
+
+std::optional<std::string> AuthForgeClient::ParseRegQueryMachineGuid(const std::string &output) {
+  std::size_t lineStart = 0;
+  while (lineStart <= output.size()) {
+    std::size_t lineEnd = output.find('\n', lineStart);
+    if (lineEnd == std::string::npos) {
+      lineEnd = output.size();
+    }
+    std::vector<std::string> tokens;
+    std::string current;
+    for (std::size_t i = lineStart; i < lineEnd; ++i) {
+      const char ch = output[i];
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+        if (!current.empty()) {
+          tokens.push_back(current);
+          current.clear();
+        }
+      } else {
+        current.push_back(ch);
+      }
+    }
+    if (!current.empty()) {
+      tokens.push_back(current);
+    }
+    if (tokens.size() >= 3 && ToLower(tokens[0]) == "machineguid" && tokens[1] == "REG_SZ") {
+      return tokens[2];
+    }
+    if (lineEnd == output.size()) {
+      break;
+    }
+    lineStart = lineEnd + 1;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> AuthForgeClient::ReadOsMachineId() noexcept {
+  try {
+#if defined(__APPLE__)
+    const std::optional<std::string> output = RunIoregPlatformExpert();
+    if (!output.has_value()) {
+      return std::nullopt;
+    }
+    const std::optional<std::string> raw = ParseIoregPlatformUuid(*output);
+    return raw.has_value() ? NormalizeMachineId(*raw) : std::nullopt;
+#elif defined(__linux__)
+    for (const char *path : {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
+      std::ifstream file(path, std::ios::in | std::ios::binary);
+      if (!file) {
+        continue;
+      }
+      std::ostringstream content;
+      content << file.rdbuf();
+      if (std::optional<std::string> id = NormalizeMachineId(content.str()); id.has_value()) {
+        return id;
+      }
+    }
+    return std::nullopt;
+#elif defined(_WIN32)
+    char buffer[256] = {};
+    DWORD size = sizeof(buffer);
+    const LONG rc = RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid",
+                                 RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, buffer, &size);
+    if (rc != ERROR_SUCCESS) {
+      return std::nullopt;
+    }
+    buffer[sizeof(buffer) - 1] = '\0';
+    return NormalizeMachineId(std::string(buffer));
+#else
+    return std::nullopt;
+#endif
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
 std::string AuthForgeClient::ComputeHwid() const {
+  std::optional<std::string> machineId = ReadOsMachineId();
+  if (!machineId.has_value()) {
+    machineId = "legacy:" + ComputeLegacyFingerprint();
+  }
+  return HwidFromMachineId(appId_, *machineId);
+}
+
+std::string AuthForgeClient::ComputeLegacyFingerprint() const {
   const std::string mac = SafeMacAddress();
   const std::string cpu = SafeCpuInfo();
   const std::string disk = SafeDiskSerial();
