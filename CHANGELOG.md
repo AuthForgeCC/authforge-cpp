@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.1
+
+Drop-in replacement for 2.0.0: no API or ABI change (the header only gains the `AUTHFORGE_SDK_VERSION` macro) and the HWID is unchanged.
+
+### Fixes
+
+- **App and license variables no longer disappear after the first online check-in.** With `OnlineHeartbeat::On`, `GetAppVariablesJson()` and `GetLicenseVariablesJson()` returned nothing from the first successful check-in (after `heartbeatInterval`, 15 minutes by default) until the next `Login()`. A check-in response carries no variables and the SDK cleared its copy. An app that gates a tier or feature on a variable silently dropped its users to the default tier mid-session. Affected: every app that enables online check-ins and reads variables through these getters. The default grace period mode and offline license files were not affected. The variables from `Login()` are now kept across check-ins. A new `Login()` still replaces them (and clears them when the server sends none) and `Logout()` clears them. As before, a change made in the dashboard reaches a running app at its next `Login()`.
+- **A validate response is only accepted for the device and license that asked for it.** The server signs the HWID and license key of the request into every `/auth/validate` response, but the SDK did not compare them with what it had sent. A response the server had signed for one device and license could therefore be accepted on another. Affected: every app that activates online. `Login()` and `ValidateLicense()` now fail with the definitive `signature_mismatch` (`ValidateLicenseResult::errorCode` is `signature_mismatch`; the exception's `what()` is `signature_mismatch: signed response is for a different device or license`) when the signed `hwid` or `licenseKey` is not exactly the value this client sent, `hwidOverride` included. A field the response does not carry is not checked, so responses without them are accepted as before; check-in responses carry neither and are unchanged.
+
+### Other
+
+- **SDK identification header.** Every request to the AuthForge API (`/auth/validate`, `/auth/heartbeat`, `/auth/selfban`, `/auth/offline/activate`) carries `X-AuthForge-SDK: authforge-cpp/<version>`. The version is the new `AUTHFORGE_SDK_VERSION` macro in `authforge_sdk.h`; CMake refuses to configure when it differs from the project version. If a proxy between your app and AuthForge only lets listed request headers through, add this one.
+
+### Tests
+
+- `tests/signed_response_test.cpp` signs payloads with a throwaway key and covers variables across check-ins and the HWID / license key check (ctest `signed_response`). `tests/heartbeat_test.cpp` checks with the shared vectors that variables survive `heartbeat_success`.
+- `tests/request_header_test.cpp` sends each endpoint's request through the real libcurl transport to a server on `127.0.0.1` and checks the header (ctest `request_header`).
+
 ## 2.0.0
 
 ### Breaking

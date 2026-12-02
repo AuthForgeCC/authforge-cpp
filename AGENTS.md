@@ -122,8 +122,8 @@ The old string-mode constructors still work and behave exactly as before, but th
 | `Logout()` | `void` | Stops background checks and clears state |
 | `IsAuthenticated()` | `bool` | Whether authenticated |
 | `GetSessionDataJson()` | `std::optional<std::string>` | Payload JSON string |
-| `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON |
-| `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON |
+| `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON from the last `Login()`; kept across online check-ins |
+| `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON from the last `Login()`; kept across online check-ins |
 
 ## Error codes the server can return
 
@@ -210,6 +210,7 @@ if (!(std::filesystem::exists(licensePath) && client.LoginFromFile(licensePath))
 - A transient failure after the signed session TTL is reported as `session_expired` (definitive).
 - On check-ins, `hwid_mismatch` means the HWID is no longer bound to the license (for example after an HWID reset); `blocked` means the HWID or IP is blacklisted or not whitelisted.
 - `unexpected_response`: a check-in failure body that is not `{"status":"failed","error":"<code>"}`; never treated as a verdict.
+- `signature_mismatch`: the response signature does not verify, or a correctly signed `/auth/validate` response names another `hwid` or `licenseKey` than the ones this client sent (`what()` is then `signature_mismatch: signed response is for a different device or license`).
 - Only `rate_limited` (or a 429 with no error code) is retried (2s, then 5s). `no_credits`, `demo_quota_exceeded` and `app_burn_cap_reached` are not retried.
 
 ```cpp

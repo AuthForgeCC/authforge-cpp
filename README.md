@@ -18,6 +18,7 @@ Everything in this list ships in `authforge_sdk.h` / `authforge_sdk.cpp` today:
 - **Ed25519 signature verification** (libsodium) on every `/auth/validate` and `/auth/heartbeat` response; tampered or unsigned responses are rejected.
 - **Key rotation**: a single-key constructor (also accepts a comma-separated string) and a `std::vector<std::string>` rotation-set constructor. The SDK trusts a signature that matches **any** key, so you can roll the server-side signing key without breaking deployed clients.
 - **Nonce anti-replay**: a fresh 128-bit nonce is sent on every request and the echoed nonce in the signed payload is checked before the response is accepted.
+- **Response binding**: a `/auth/validate` response is accepted only when the HWID and license key signed into it are exactly the ones this client sent, so a response issued for one device and license is rejected on another (`signature_mismatch`).
 - **HWID v2**: `sha256("authforge-hwid-v2|" + appId + "|" + machineId)` from the OS machine id (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`). Stable across network changes and identical across all AuthForge SDKs for the same app and machine; falls back to the legacy MAC + CPU + disk serial fingerprint only when no OS id can be read. Containers without a unique `/etc/machine-id` should use `hwidOverride`.
 - **`hwidOverride`**: bind to any identity instead of the machine (for example `tg:<id>`, `discord:<id>`).
 - **Seat enforcement**: the server binds each HWID into a license's free slots up to `maxHwidSlots`; `maxHwidSlots` / `hwidCount` are surfaced on the validate result. A shared (unlimited-seat) key skips per-device binding.
@@ -26,7 +27,7 @@ Everything in this list ships in `authforge_sdk.h` / `authforge_sdk.cpp` today:
 - **Self-serve offline activation**: `ActivateOffline(key, path)` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, verifies it locally and writes it atomically (see [Self-serve offline activation](#self-serve-offline-activation)).
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session.
 - **Grace period duration control** (`ttlSeconds`) with server-side clamping to `[3600, 604800]`.
-- **App variables / license variables** for feature flags and tiered licensing.
+- **App variables / license variables** for feature flags and tiered licensing, readable for the whole session (online check-ins keep them).
 - **Automatic retries** for rate-limited and transient network failures, with a fresh nonce per rate-limit retry.
 - **Typed failures**: `authforge::AuthForgeError` carries the server code plus a transient/definitive classification (see [Failure Handling](#failure-handling)).
 
@@ -168,14 +169,14 @@ A desktop app with online check-ins running 6h/day at a 15-minute interval burns
 | `Logout()` | `void` | Stops background checks and clears all session/auth state |
 | `IsAuthenticated()` | `bool` | True when an active authenticated session exists |
 | `GetSessionDataJson()` | `std::optional<std::string>` | Full decoded payload JSON |
-| `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON (if present) |
-| `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON (if present) |
+| `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON from the last `Login()` or offline file (if present); kept across online check-ins |
+| `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON from the last `Login()` or offline file (if present); kept across online check-ins |
 
 ## Grace period and online check-ins
 
 **Grace period (default).** After a successful online activation, the app keeps running on the Ed25519-signed session without contacting AuthForge. The background loop re-verifies the signed session locally and triggers failure with `session_expired` when the grace period ends. The grace period equals the session TTL: default 24h, and the server clamps requested values (`ttlSeconds`) to 1h to 7d. This is session continuation after one successful online activation, not persistent offline licensing, and a mid-session revocation cannot take effect until the next online activation.
 
-**Online check-ins (opt-in).** Construct the client with `authforge::OnlineHeartbeat::On` and the SDK calls `/auth/heartbeat` every `heartbeatInterval` seconds with a fresh nonce, verifies signature + nonce, and triggers failure on invalid session state. Definitive failures clear the session and stop check-ins; transient ones (network, server errors, `no_credits`, ...) are reported and check-ins continue (see [Failure Handling](#failure-handling)). Choose this for fast revocation and concurrent-use detection.
+**Online check-ins (opt-in).** Construct the client with `authforge::OnlineHeartbeat::On` and the SDK calls `/auth/heartbeat` every `heartbeatInterval` seconds with a fresh nonce, verifies signature + nonce, and triggers failure on invalid session state. A check-in refreshes the session but carries no variables: the app and license variables from `Login()` stay available, and a change made in the dashboard is picked up at the next `Login()`. Definitive failures clear the session and stop check-ins; transient ones (network, server errors, `no_credits`, ...) are reported and check-ins continue (see [Failure Handling](#failure-handling)). Choose this for fast revocation and concurrent-use detection.
 
 ## Offline license files (`.authforge`)
 
@@ -308,6 +309,7 @@ If authentication fails, the SDK calls your `onFailure` callback if one is provi
 - A transient failure after the session's signed TTL has passed is reported as `session_expired` (definitive). The grace period check also ends with `session_expired`.
 - On check-ins, `hwid_mismatch` means this device's HWID is no longer bound to the license (for example after an HWID reset), and `blocked` means the HWID or IP is blacklisted or not on the app's whitelist.
 - `unexpected_response` means a check-in failure body that is not `{"status":"failed","error":"<code>"}` (for example a proxy error in JSON). It is never treated as a verdict; `what()` keeps the raw `status`/`error`.
+- `signature_mismatch` is reported for a response whose signature does not verify and for a correctly signed `/auth/validate` response whose `hwid` or `licenseKey` is not the one this client sent. In the second case the exception's `what()` is `signature_mismatch: signed response is for a different device or license`; `ValidateLicenseResult::errorCode` is the bare `signature_mismatch`.
 - Unknown snake_case server codes are passed through as-is instead of becoming `unknown_error`.
 
 Request retries are automatic inside the internal HTTP layer:
@@ -379,15 +381,17 @@ client.SelfBan("", "", false, true, true);
 
 ## How It Works
 
-1. **Activate**: `Login` uses `hwidOverride` when non-empty; otherwise it derives the HWID from the OS machine id (HWID v2; legacy MAC + CPU + disk serial fingerprint only as a fallback). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks.
+1. **Activate**: `Login` uses `hwidOverride` when non-empty; otherwise it derives the HWID from the OS machine id (HWID v2; legacy MAC + CPU + disk serial fingerprint only as a fallback). It then generates a random nonce and sends everything to the AuthForge API. The server validates the license key, binds the HWID, deducts a credit, and returns a signed payload. The SDK verifies the Ed25519 signature and nonce to prevent replay attacks, and checks that the HWID and license key in the signed payload are the ones it sent (a field the payload does not carry is not checked).
 
 2. **Background checks**: a background thread runs at the configured interval (`Logout()` stops it; the destructor joins it). By default it re-verifies the stored signed session locally and enforces the grace period without network calls. With online check-ins enabled, it instead sends a fresh nonce to `/auth/heartbeat` and verifies the response.
 
 3. **Crypto**: both `/validate` and `/heartbeat` responses are signed by AuthForge with your app's Ed25519 private key. The SDK verifies every signed `payload` using your configured `publicKey` and rejects tampered responses.
 
+4. **SDK identification**: every request to the AuthForge API carries the header `X-AuthForge-SDK: authforge-cpp/<version>`. The version is the `AUTHFORGE_SDK_VERSION` macro in `authforge_sdk.h` and matches the CMake project version.
+
 ## Test Vectors
 
-The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `tests/heartbeat_test.cpp` covers the heartbeat failure contract (classification, retries, session clearing, callback thread safety) against a fake transport. `tests/self_serve_activation_test.cpp` runs `self_serve_activation_vectors.json` (the cross-SDK suite for `ActivateOffline()`) against a fake transport. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`, copied unmodified into every SDK) is the cross-SDK HWID v2 suite, run by `tests/hwid_vectors_test.cpp` (plus a live check on macOS). Run them all with:
+The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `tests/heartbeat_test.cpp` covers the heartbeat failure contract (classification, retries, session clearing, callback thread safety) against a fake transport. `tests/self_serve_activation_test.cpp` runs `self_serve_activation_vectors.json` (the cross-SDK suite for `ActivateOffline()`) against a fake transport. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`, copied unmodified into every SDK) is the cross-SDK HWID v2 suite, run by `tests/hwid_vectors_test.cpp` (plus a live check on macOS). Two tests use no vector file: `tests/signed_response_test.cpp` signs its own payloads to cover variables across check-ins and the HWID / license key check on validate responses, and `tests/request_header_test.cpp` checks the `X-AuthForge-SDK` header through the real libcurl transport against a server on `127.0.0.1`. Run them all with:
 
 ```bash
 cmake -S . -B build -DAUTHFORGE_BUILD_TESTS=ON

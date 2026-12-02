@@ -16,6 +16,11 @@
 #include <utility>
 #include <vector>
 
+/// SDK version. Must equal the CMake project version (the configure step and
+/// the tests check it). Sent to the AuthForge API on every request as
+/// `X-AuthForge-SDK: authforge-cpp/<version>`.
+#define AUTHFORGE_SDK_VERSION "2.0.1"
+
 namespace authforge {
 
 /// True unless `code` is a definitive AuthForge verdict. Definitive codes:
@@ -23,7 +28,9 @@ namespace authforge {
 /// malformed_request, app_disabled, invalid_app, the self-serve offline
 /// activation refusals (offline_activation_disabled,
 /// offline_activation_requires_perpetual, offline_activation_requires_seats,
-/// offline_activation_limit_reached) and the SDK-local signature_mismatch and
+/// offline_activation_limit_reached) and the SDK-local signature_mismatch
+/// (also reported when a signed validate response names another HWID or
+/// license key than the ones this client sent) and
 /// offline_file_rejected. Everything else (http_error_N, network_error,
 /// timeout, no_credits, rate_limited, unknown codes, ...) is transient.
 bool IsTransientErrorCode(const std::string &code);
@@ -317,6 +324,8 @@ public:
   /// LoginFromFile, SessionKind::None when logged out.
   SessionKind GetSessionKind() const;
   std::optional<std::string> GetSessionDataJson() const;
+  /// Variables from the last Login (or offline file). Online check-ins keep
+  /// them: a check-in response carries no variables.
   std::optional<std::string> GetAppVariablesJson() const;
   std::optional<std::string> GetLicenseVariablesJson() const;
 

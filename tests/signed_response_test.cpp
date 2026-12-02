@@ -1,0 +1,424 @@
+// Signed response handling that the shared vectors do not cover.
+//
+// 1. App and license variables survive online check-ins: a check-in payload
+//    carries no variables, so the ones from Login must stay readable.
+// 2. A validate response is only accepted when the HWID and license key
+//    signed into it are the ones this client sent.
+//
+// Payloads are signed here with a throwaway Ed25519 key and served through a
+// fake transport, so no shared vector file is involved. Built with
+// -DAUTHFORGE_BUILD_TESTS=ON and run through ctest.
+#include "authforge_sdk.h"
+
+#include <sodium.h>
+
+#include <array>
+#include <chrono>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace authforge {
+
+// Befriended by AuthForgeClient (see authforge_sdk.h). tests/heartbeat_test.cpp
+// defines its own copy; the two are never linked into the same executable.
+struct HeartbeatTestAccess {
+  using Response = AuthForgeClient::HttpResponse;
+  using Transport = std::function<Response(const std::string &, const std::string &, long)>;
+
+  static void SetTransport(AuthForgeClient &client, Transport transport) { client.transport_ = std::move(transport); }
+  static void SetSleep(AuthForgeClient &client, std::function<void(std::chrono::seconds)> sleep) {
+    client.sleep_ = std::move(sleep);
+  }
+  static void SetNonce(AuthForgeClient &client, const std::string &nonce) {
+    client.nonce_ = [nonce]() { return nonce; };
+  }
+  static bool Tick(AuthForgeClient &client) { return client.HeartbeatTick(); }
+  static std::string SessionToken(const AuthForgeClient &client) {
+    std::lock_guard<std::mutex> guard(client.lock_);
+    return client.sessionToken_;
+  }
+};
+
+} // namespace authforge
+
+namespace {
+
+using authforge::AuthForgeClient;
+using authforge::AuthForgeError;
+using Access = authforge::HeartbeatTestAccess;
+using Response = Access::Response;
+
+int g_failures = 0;
+
+void Check(bool condition, const std::string &message) {
+  if (!condition) {
+    ++g_failures;
+    std::cerr << "FAIL: " << message << "\n";
+  }
+}
+
+constexpr const char *kNonce = "nonce-local-001";
+constexpr const char *kHwid = "hwid-local";
+constexpr const char *kLicenseKey = "KEY-LOCAL-0001";
+constexpr const char *kBindingMessage = "signature_mismatch: signed response is for a different device or license";
+
+std::string Base64(const unsigned char *data, std::size_t size) {
+  std::string out(sodium_base64_encoded_len(size, sodium_base64_VARIANT_ORIGINAL), '\0');
+  sodium_bin2base64(out.data(), out.size(), data, size, sodium_base64_VARIANT_ORIGINAL);
+  // The encoded length counts the terminating NUL.
+  out.pop_back();
+  return out;
+}
+
+// Stands in for the app signing key the server holds.
+class Signer {
+public:
+  Signer() { crypto_sign_keypair(publicKey_.data(), secretKey_.data()); }
+
+  std::string PublicKey() const { return Base64(publicKey_.data(), publicKey_.size()); }
+
+  // A success response shaped like the server's: the signature covers the
+  // UTF-8 bytes of the base64 payload string.
+  Response Respond(const std::string &payloadJson) const {
+    const std::string payload =
+        Base64(reinterpret_cast<const unsigned char *>(payloadJson.data()), payloadJson.size());
+    std::array<unsigned char, crypto_sign_BYTES> signature{};
+    crypto_sign_detached(signature.data(), nullptr, reinterpret_cast<const unsigned char *>(payload.data()),
+                         payload.size(), secretKey_.data());
+    Response response;
+    response.transportOk = true;
+    response.status = 200;
+    response.body = "{\"status\":\"success\",\"payload\":\"" + payload + "\",\"signature\":\"" +
+                    Base64(signature.data(), signature.size()) + "\",\"keyId\":\"kid-local\"}";
+    return response;
+  }
+
+private:
+  std::array<unsigned char, crypto_sign_PUBLICKEYBYTES> publicKey_{};
+  std::array<unsigned char, crypto_sign_SECRETKEYBYTES> secretKey_{};
+};
+
+// Payload with the members every signed response has, in the server's order.
+// `members` is appended after the nonce (",\"hwid\":..."); `leading` goes
+// before sessionToken ("\"appVariables\":{...},").
+std::string Payload(const std::string &sessionToken, const std::string &members = "", const std::string &leading = "") {
+  return "{" + leading + "\"sessionToken\":\"" + sessionToken +
+         "\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"expiresIn\":1900000000,\"nonce\":\"" + kNonce + "\"" +
+         members + "}";
+}
+
+std::string Bound(const std::string &hwidJson, const std::string &licenseKeyJson) {
+  return ",\"requestId\":\"req-local-001\",\"hwid\":" + hwidJson + ",\"licenseKey\":" + licenseKeyJson;
+}
+
+std::string Quoted(const std::string &value) { return "\"" + value + "\""; }
+
+struct Failure {
+  std::string reason;
+  std::string what;
+  std::string code;
+  bool fatal = false;
+};
+
+struct Wire {
+  std::mutex mutex;
+  Response reply;
+  std::vector<std::string> urls;
+  std::vector<std::string> bodies;
+};
+
+struct Session {
+  std::shared_ptr<Wire> wire = std::make_shared<Wire>();
+  std::shared_ptr<std::vector<Failure>> failures = std::make_shared<std::vector<Failure>>();
+  std::unique_ptr<AuthForgeClient> client;
+
+  explicit Session(const Signer &signer, const std::string &hwidOverride = kHwid) {
+    auto recorded = failures;
+    client = std::make_unique<AuthForgeClient>(
+        "app-local",
+        "secret-local",
+        signer.PublicKey(),
+        authforge::OnlineHeartbeat::On,
+        900,
+        "http://127.0.0.1:9",
+        [recorded](const std::string &reason, const std::exception *exc) {
+          Failure failure;
+          failure.reason = reason;
+          if (exc != nullptr) {
+            failure.what = exc->what();
+          }
+          if (const auto *error = dynamic_cast<const AuthForgeError *>(exc)) {
+            failure.code = error->code();
+            failure.fatal = error->isFatal();
+          }
+          recorded->push_back(failure);
+        },
+        15,
+        0,
+        hwidOverride);
+    auto shared = wire;
+    Access::SetTransport(*client, [shared](const std::string &url, const std::string &body, long) {
+      std::lock_guard<std::mutex> guard(shared->mutex);
+      shared->urls.push_back(url);
+      shared->bodies.push_back(body);
+      return shared->reply;
+    });
+    Access::SetSleep(*client, [](std::chrono::seconds) {});
+    Access::SetNonce(*client, kNonce);
+  }
+
+  void Reply(const Response &response) {
+    std::lock_guard<std::mutex> guard(wire->mutex);
+    wire->reply = response;
+  }
+
+  std::string LastUrl() {
+    std::lock_guard<std::mutex> guard(wire->mutex);
+    return wire->urls.empty() ? std::string() : wire->urls.back();
+  }
+
+  std::string LastBody() {
+    std::lock_guard<std::mutex> guard(wire->mutex);
+    return wire->bodies.empty() ? std::string() : wire->bodies.back();
+  }
+};
+
+bool EndsWith(const std::string &value, const std::string &suffix) {
+  return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string Shown(const std::optional<std::string> &value) { return value.has_value() ? *value : "<none>"; }
+
+// Login and ValidateLicense must both accept the payload.
+void ExpectAccepted(const std::string &label, const Signer &signer, const std::string &payloadJson,
+                    const std::string &licenseKey = kLicenseKey, const std::string &hwidOverride = kHwid) {
+  Session s(signer, hwidOverride);
+  s.Reply(signer.Respond(payloadJson));
+  const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(licenseKey);
+  Check(validated.valid, label + ": ValidateLicense valid (got " + validated.errorCode + ")");
+  Check(s.client->Login(licenseKey), label + ": Login succeeds");
+  Check(s.client->IsAuthenticated(), label + ": authenticated");
+  Check(s.failures->empty(), label + ": no onFailure");
+}
+
+// Login and ValidateLicense must both reject the payload the way a bad
+// signature is rejected.
+void ExpectRejected(const std::string &label, const Signer &signer, const std::string &payloadJson,
+                    const std::string &licenseKey = kLicenseKey, const std::string &hwidOverride = kHwid) {
+  Session s(signer, hwidOverride);
+  s.Reply(signer.Respond(payloadJson));
+  const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(licenseKey);
+  Check(!validated.valid, label + ": ValidateLicense not valid");
+  // errorCode is the bare code, as for any other signature failure; the
+  // explanation is on the exception Login() reports.
+  Check(validated.errorCode == "signature_mismatch",
+        label + ": ValidateLicense errorCode (got " + validated.errorCode + ")");
+  Check(validated.sessionToken.empty() && validated.sessionDataJson.empty(),
+        label + ": ValidateLicense exposes nothing from the rejected payload");
+  Check(!s.client->Login(licenseKey), label + ": Login fails");
+  Check(!s.client->IsAuthenticated(), label + ": not authenticated");
+  Check(!s.client->GetSessionDataJson().has_value(), label + ": no session data stored");
+  Check(s.failures->size() == 1, label + ": onFailure called once (got " + std::to_string(s.failures->size()) + ")");
+  if (!s.failures->empty()) {
+    const Failure &failure = s.failures->front();
+    Check(failure.reason == "login_failed", label + ": reason login_failed");
+    Check(failure.code == "signature_mismatch", label + ": code signature_mismatch (got " + failure.code + ")");
+    Check(failure.fatal, label + ": definitive");
+    Check(failure.what == kBindingMessage, label + ": what() (got " + failure.what + ")");
+  }
+}
+
+void TestVariablesSurviveCheckIns(const Signer &signer) {
+  const std::string variables =
+      ",\"appVariables\":{\"tier\":\"pro\"},\"licenseVariables\":{\"plan\":\"team\",\"seats\":5}";
+  const std::string bound = Bound(Quoted(kHwid), Quoted(kLicenseKey));
+
+  Session s(signer);
+  s.Reply(signer.Respond(Payload("session.login.token", bound + variables)));
+  Check(s.client->Login(kLicenseKey), "variables: login succeeds");
+  Check(EndsWith(s.LastUrl(), "/auth/validate"), "variables: login used /auth/validate");
+  Check(Shown(s.client->GetAppVariablesJson()) == "{\"tier\":\"pro\"}", "variables: app variables after login");
+  Check(Shown(s.client->GetLicenseVariablesJson()) == "{\"plan\":\"team\",\"seats\":5}",
+        "variables: license variables after login");
+
+  // The real check-in payload: a refreshed session, no variables, no binding.
+  s.Reply(signer.Respond(Payload("session.checkin.token")));
+  for (int round = 1; round <= 2; ++round) {
+    const std::string label = "variables: check-in " + std::to_string(round);
+    Check(Access::Tick(*s.client), label + " ok");
+    Check(EndsWith(s.LastUrl(), "/auth/heartbeat"), label + " used /auth/heartbeat");
+    Check(Access::SessionToken(*s.client) == "session.checkin.token", label + " refreshed the session token");
+    Check(Shown(s.client->GetAppVariablesJson()) == "{\"tier\":\"pro\"}",
+          label + " keeps app variables (got " + Shown(s.client->GetAppVariablesJson()) + ")");
+    Check(Shown(s.client->GetLicenseVariablesJson()) == "{\"plan\":\"team\",\"seats\":5}",
+          label + " keeps license variables (got " + Shown(s.client->GetLicenseVariablesJson()) + ")");
+  }
+  Check(s.failures->empty(), "variables: no onFailure across check-ins");
+  Check(s.client->IsAuthenticated(), "variables: still authenticated");
+
+  // A check-in that does bring variables replaces only what it brings.
+  s.Reply(signer.Respond(Payload("session.checkin.token", ",\"licenseVariables\":{\"plan\":\"solo\"}")));
+  Check(Access::Tick(*s.client), "variables: check-in with license variables ok");
+  Check(Shown(s.client->GetLicenseVariablesJson()) == "{\"plan\":\"solo\"}",
+        "variables: check-in replaces license variables it carries");
+  Check(Shown(s.client->GetAppVariablesJson()) == "{\"tier\":\"pro\"}",
+        "variables: check-in leaves app variables it does not carry");
+
+  // A new login without variables clears the old ones; a check-in afterwards
+  // does not bring them back.
+  s.Reply(signer.Respond(Payload("session.relogin.token", bound)));
+  Check(s.client->Login(kLicenseKey), "variables: second login succeeds");
+  Check(!s.client->GetAppVariablesJson().has_value(), "variables: login without app variables clears them");
+  Check(!s.client->GetLicenseVariablesJson().has_value(), "variables: login without license variables clears them");
+  s.Reply(signer.Respond(Payload("session.checkin.token")));
+  Check(Access::Tick(*s.client), "variables: check-in after variable-less login ok");
+  Check(!s.client->GetAppVariablesJson().has_value() && !s.client->GetLicenseVariablesJson().has_value(),
+        "variables: still none after check-in");
+
+  // Logout still clears them.
+  s.Reply(signer.Respond(Payload("session.login.token", bound + variables)));
+  Check(s.client->Login(kLicenseKey), "variables: third login succeeds");
+  Check(s.client->GetAppVariablesJson().has_value(), "variables: present before logout");
+  s.client->Logout();
+  Check(!s.client->GetAppVariablesJson().has_value() && !s.client->GetLicenseVariablesJson().has_value(),
+        "variables: cleared by logout");
+}
+
+void TestResponseBinding(const Signer &signer) {
+  // The request carries exactly the values the response is compared with.
+  {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.login.token", Bound(Quoted(kHwid), Quoted(kLicenseKey)))));
+    Check(s.client->Login(kLicenseKey), "binding: matching response accepted");
+    const std::string body = s.LastBody();
+    Check(body.find("\"hwid\":\"" + std::string(kHwid) + "\"") != std::string::npos, "binding: request sends the HWID");
+    Check(body.find("\"licenseKey\":\"" + std::string(kLicenseKey) + "\"") != std::string::npos,
+          "binding: request sends the license key");
+  }
+
+  ExpectAccepted("binding: matching hwid and licenseKey", signer,
+                 Payload("session.login.token", Bound(Quoted(kHwid), Quoted(kLicenseKey))));
+
+  ExpectRejected("binding: other hwid", signer,
+                 Payload("session.login.token", Bound(Quoted("hwid-of-the-buyer"), Quoted(kLicenseKey))));
+  ExpectRejected("binding: other licenseKey", signer,
+                 Payload("session.login.token", Bound(Quoted(kHwid), Quoted("KEY-OF-THE-BUYER"))));
+  ExpectRejected("binding: other hwid and licenseKey", signer,
+                 Payload("session.login.token", Bound(Quoted("hwid-of-the-buyer"), Quoted("KEY-OF-THE-BUYER"))));
+
+  // Exact comparison: no trimming, no case folding, no prefix match.
+  ExpectRejected("binding: hwid differs in case", signer,
+                 Payload("session.login.token", Bound(Quoted("HWID-LOCAL"), Quoted(kLicenseKey))));
+  ExpectRejected("binding: hwid with trailing space", signer,
+                 Payload("session.login.token", Bound(Quoted(std::string(kHwid) + " "), Quoted(kLicenseKey))));
+  ExpectRejected("binding: licenseKey is a prefix", signer,
+                 Payload("session.login.token", Bound(Quoted(kHwid), Quoted("KEY-LOCAL"))));
+  ExpectRejected("binding: empty hwid", signer, Payload("session.login.token", Bound(Quoted(""), Quoted(kLicenseKey))));
+
+  // Payloads without the members (older servers) and members that are not
+  // strings are not enforced.
+  ExpectAccepted("binding: no hwid, no licenseKey", signer, Payload("session.login.token"));
+  ExpectAccepted("binding: only licenseKey present", signer,
+                 Payload("session.login.token", ",\"licenseKey\":" + Quoted(kLicenseKey)));
+  ExpectRejected("binding: only hwid present and wrong", signer,
+                 Payload("session.login.token", ",\"hwid\":\"hwid-of-the-buyer\""));
+  ExpectAccepted("binding: members are not strings", signer,
+                 Payload("session.login.token", Bound("12345", "null")));
+
+  // Only top-level members count. Variables may use the same names.
+  ExpectAccepted("binding: same names inside variables", signer,
+                 Payload("session.login.token",
+                         Bound(Quoted(kHwid), Quoted(kLicenseKey)) +
+                             ",\"licenseVariables\":{\"hwid\":\"note\",\"licenseKey\":\"note\"}"));
+  ExpectAccepted("binding: names only inside variables", signer,
+                 Payload("session.login.token", ",\"appVariables\":{\"hwid\":\"note\",\"licenseKey\":\"note\"}"));
+  ExpectRejected("binding: matching values inside variables do not hide a top-level mismatch", signer,
+                 Payload("session.login.token", Bound(Quoted("hwid-of-the-buyer"), Quoted(kLicenseKey)),
+                         "\"appVariables\":{\"hwid\":\"" + std::string(kHwid) + "\",\"list\":[\"}\",{\"a\":\"]\"}]},"));
+
+  // An HWID override is what the client sends, so it is what must come back.
+  ExpectAccepted("binding: override echoed", signer,
+                 Payload("session.login.token", Bound(Quoted("tg:424242"), Quoted(kLicenseKey))), kLicenseKey,
+                 "tg:424242");
+  ExpectRejected("binding: override not echoed", signer,
+                 Payload("session.login.token", Bound(Quoted("tg:111111"), Quoted(kLicenseKey))), kLicenseKey,
+                 "tg:424242");
+
+  // Without an override the derived HWID is compared.
+  {
+    AuthForgeClient probe("app-local", "secret-local", signer.PublicKey());
+    const std::string derived = probe.GetHwid();
+    Check(!derived.empty(), "binding: derived HWID available");
+    ExpectAccepted("binding: derived HWID echoed", signer,
+                   Payload("session.login.token", Bound(Quoted(derived), Quoted(kLicenseKey))), kLicenseKey, "");
+    ExpectRejected("binding: derived HWID not echoed", signer,
+                   Payload("session.login.token", Bound(Quoted(kHwid), Quoted(kLicenseKey))), kLicenseKey, "");
+  }
+
+  // Values that need JSON escaping still compare byte for byte, whichever
+  // escape form the server chose.
+  {
+    const std::string key = "K\"E\\Y/\t\xC3\xA9\xF0\x9F\x98\x80"; // K"E\Y/<tab>e-acute, U+1F600
+    ExpectAccepted("binding: escaped licenseKey, short escapes", signer,
+                   Payload("session.login.token",
+                           Bound(Quoted(kHwid), "\"K\\\"E\\\\Y/\\t\xC3\xA9\xF0\x9F\x98\x80\"")),
+                   key);
+    ExpectAccepted("binding: escaped licenseKey, unicode escapes", signer,
+                   Payload("session.login.token",
+                           Bound(Quoted(kHwid), "\"K\\u0022E\\u005cY\\/\\u0009\\u00E9\\ud83d\\ude00\"")),
+                   key);
+    ExpectRejected("binding: escaped licenseKey differs", signer,
+                   Payload("session.login.token",
+                           Bound(Quoted(kHwid), "\"K\\\"E\\\\Y/\\t\xC3\xA9\xF0\x9F\x98\x81\"")),
+                   key);
+    // A lone surrogate cannot equal anything this client sent.
+    ExpectRejected("binding: undecodable hwid", signer,
+                   Payload("session.login.token", Bound("\"\\ud800\"", Quoted(kLicenseKey))));
+  }
+
+  // A rejected response leaves an existing session alone.
+  {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.first.token", Bound(Quoted(kHwid), Quoted(kLicenseKey)))));
+    Check(s.client->Login(kLicenseKey), "binding: first login succeeds");
+    s.Reply(signer.Respond(Payload("session.other.token", Bound(Quoted("hwid-of-the-buyer"), Quoted(kLicenseKey)))));
+    Check(!s.client->Login(kLicenseKey), "binding: relayed second login fails");
+    Check(Access::SessionToken(*s.client) == "session.first.token", "binding: first session untouched");
+  }
+
+  // Check-in responses carry neither member and keep working after a bound login.
+  {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.login.token", Bound(Quoted(kHwid), Quoted(kLicenseKey)))));
+    Check(s.client->Login(kLicenseKey), "binding: login before check-in");
+    s.Reply(signer.Respond(Payload("session.checkin.token")));
+    Check(Access::Tick(*s.client), "binding: check-in without the members accepted");
+    Check(s.client->IsAuthenticated() && s.failures->empty(), "binding: session kept after check-in");
+  }
+}
+
+} // namespace
+
+int main() {
+  if (sodium_init() < 0) {
+    std::cerr << "sodium_init failed\n";
+    return 2;
+  }
+  const Signer signer;
+
+  TestVariablesSurviveCheckIns(signer);
+  TestResponseBinding(signer);
+
+  if (g_failures != 0) {
+    std::cerr << g_failures << " check(s) failed\n";
+    return 1;
+  }
+  std::cout << "signed response handling: all checks passed\n";
+  return 0;
+}

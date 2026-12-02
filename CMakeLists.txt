@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
-project(AuthForgeCPPSDK VERSION 2.0.0 LANGUAGES CXX)
+project(AuthForgeCPPSDK VERSION 2.0.1 LANGUAGES CXX)
+
+# authforge_sdk.h states the version as well, because the SDK is also used by
+# copying the sources into a project. Refuse to configure when the two differ.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/authforge_sdk.h" AUTHFORGE_HEADER_VERSION_LINE
+     REGEX "^#define AUTHFORGE_SDK_VERSION ")
+if(NOT AUTHFORGE_HEADER_VERSION_LINE STREQUAL "#define AUTHFORGE_SDK_VERSION \"${PROJECT_VERSION}\"")
+  message(FATAL_ERROR
+    "AUTHFORGE_SDK_VERSION in authforge_sdk.h must be \"${PROJECT_VERSION}\" (found: ${AUTHFORGE_HEADER_VERSION_LINE})")
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -118,4 +127,27 @@ if(AUTHFORGE_BUILD_TESTS)
     NAME hwid_vectors
     COMMAND hwid_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/hwid_vectors.json"
   )
+
+  # The two tests below need no vector file and no private JSON reader, so
+  # they compile both SDK sources instead of including authforge_offline.cpp.
+
+  # Variables across check-ins and the HWID / license key binding of validate
+  # responses, with payloads signed by a throwaway key and a fake transport.
+  add_executable(signed_response_test tests/signed_response_test.cpp authforge_sdk.cpp authforge_offline.cpp)
+  target_include_directories(signed_response_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
+  target_link_libraries(signed_response_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
+  if(WIN32)
+    target_link_libraries(signed_response_test PRIVATE iphlpapi ws2_32 advapi32)
+  endif()
+  add_test(NAME signed_response COMMAND signed_response_test)
+
+  # X-AuthForge-SDK header on every endpoint, observed through the real
+  # libcurl transport by an HTTP server on 127.0.0.1.
+  add_executable(request_header_test tests/request_header_test.cpp authforge_sdk.cpp authforge_offline.cpp)
+  target_include_directories(request_header_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
+  target_link_libraries(request_header_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
+  if(WIN32)
+    target_link_libraries(request_header_test PRIVATE iphlpapi ws2_32 advapi32)
+  endif()
+  add_test(NAME request_header COMMAND request_header_test)
 endif()

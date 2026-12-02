@@ -960,7 +960,20 @@ constexpr int kMaxRequestLicenseKey = 64;
 constexpr const char *kActivationRequestTyp = "authforge-activation-request";
 constexpr const char *kBeginActivationRequest = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
 constexpr const char *kEndActivationRequest = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-constexpr const char *kActivationRequestSdkTag = "cpp/2.0.0";
+constexpr const char *kActivationRequestSdkTag = "cpp/2.0.1";
+
+constexpr bool SameText(const char *a, const char *b) {
+  while (*a != '\0' && *a == *b) {
+    ++a;
+    ++b;
+  }
+  return *a == *b;
+}
+
+// The tag stays a literal because the CI and release checks read it from this
+// file; this keeps it from drifting away from the version in the header.
+static_assert(SameText(kActivationRequestSdkTag, "cpp/" AUTHFORGE_SDK_VERSION),
+              "kActivationRequestSdkTag must be \"cpp/\" followed by AUTHFORGE_SDK_VERSION");
 
 std::string ClipRequestField(const std::string &value, int max) {
   if (static_cast<int>(value.size()) <= max) {

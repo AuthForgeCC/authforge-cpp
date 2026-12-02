@@ -135,6 +135,263 @@ std::optional<std::string> ExtractTopLevelObject(const std::string &json, const 
   return std::nullopt;
 }
 
+bool IsJsonWhitespace(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+void SkipJsonWhitespace(const std::string &json, std::size_t &pos) {
+  while (pos < json.size() && IsJsonWhitespace(json[pos])) {
+    ++pos;
+  }
+}
+
+bool ReadJsonHex4(const std::string &json, std::size_t pos, unsigned int &out) {
+  if (pos > json.size() || json.size() - pos < 4) {
+    return false;
+  }
+  unsigned int value = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    const char c = json[pos + i];
+    value <<= 4;
+    if (c >= '0' && c <= '9') {
+      value |= static_cast<unsigned int>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      value |= static_cast<unsigned int>(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      value |= static_cast<unsigned int>(c - 'A' + 10);
+    } else {
+      return false;
+    }
+  }
+  out = value;
+  return true;
+}
+
+void AppendUtf8(std::string &out, unsigned int codepoint) {
+  if (codepoint < 0x80) {
+    out.push_back(static_cast<char>(codepoint));
+  } else if (codepoint < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+    out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+  } else if (codepoint < 0x10000) {
+    out.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+  }
+}
+
+// Reads the JSON string whose opening quote is at json[pos] and leaves pos
+// after the closing quote. Escapes are decoded to UTF-8 so the result can be
+// compared byte for byte with a value this client sent. A surrogate that is
+// not part of a pair is rejected: it has no UTF-8 form.
+bool ReadJsonString(const std::string &json, std::size_t &pos, std::string &out) {
+  out.clear();
+  if (pos >= json.size() || json[pos] != '"') {
+    return false;
+  }
+  ++pos;
+  while (pos < json.size()) {
+    const char c = json[pos++];
+    if (c == '"') {
+      return true;
+    }
+    if (c != '\\') {
+      out.push_back(c);
+      continue;
+    }
+    if (pos >= json.size()) {
+      return false;
+    }
+    const char esc = json[pos++];
+    switch (esc) {
+    case '"':
+      out.push_back('"');
+      break;
+    case '\\':
+      out.push_back('\\');
+      break;
+    case '/':
+      out.push_back('/');
+      break;
+    case 'b':
+      out.push_back('\b');
+      break;
+    case 'f':
+      out.push_back('\f');
+      break;
+    case 'n':
+      out.push_back('\n');
+      break;
+    case 'r':
+      out.push_back('\r');
+      break;
+    case 't':
+      out.push_back('\t');
+      break;
+    case 'u': {
+      unsigned int codepoint = 0;
+      if (!ReadJsonHex4(json, pos, codepoint)) {
+        return false;
+      }
+      pos += 4;
+      if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+        unsigned int low = 0;
+        if (json.compare(pos, 2, "\\u") != 0 || !ReadJsonHex4(json, pos + 2, low) || low < 0xDC00 || low > 0xDFFF) {
+          return false;
+        }
+        pos += 6;
+        codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
+      } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
+        return false;
+      }
+      AppendUtf8(out, codepoint);
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
+// Steps over the JSON string whose opening quote is at json[pos] without
+// decoding it.
+bool SkipJsonString(const std::string &json, std::size_t &pos) {
+  if (pos >= json.size() || json[pos] != '"') {
+    return false;
+  }
+  ++pos;
+  while (pos < json.size()) {
+    const char c = json[pos++];
+    if (c == '"') {
+      return true;
+    }
+    if (c == '\\') {
+      if (pos >= json.size()) {
+        return false;
+      }
+      ++pos;
+    }
+  }
+  return false;
+}
+
+// Steps over one JSON value of any type starting at json[pos].
+bool SkipJsonValue(const std::string &json, std::size_t &pos) {
+  if (pos >= json.size()) {
+    return false;
+  }
+  if (json[pos] == '"') {
+    return SkipJsonString(json, pos);
+  }
+  if (json[pos] == '{' || json[pos] == '[') {
+    std::size_t depth = 0;
+    while (pos < json.size()) {
+      const char c = json[pos];
+      if (c == '"') {
+        if (!SkipJsonString(json, pos)) {
+          return false;
+        }
+        continue;
+      }
+      ++pos;
+      if (c == '{' || c == '[') {
+        ++depth;
+      } else if (c == '}' || c == ']') {
+        --depth;
+        if (depth == 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  const std::size_t start = pos;
+  while (pos < json.size() && json[pos] != ',' && json[pos] != '}' && json[pos] != ']' &&
+         !IsJsonWhitespace(json[pos])) {
+    ++pos;
+  }
+  return pos > start;
+}
+
+enum class JsonMemberState { Absent, NotString, String, Malformed };
+
+// Looks up `key` among the direct members of a JSON object and decodes its
+// value when that is a string. Unlike a text search this never matches a key
+// of a nested object (a license variable may legitimately be called "hwid").
+JsonMemberState ReadTopLevelJsonString(const std::string &json, const std::string &key, std::string &out) {
+  out.clear();
+  std::size_t pos = 0;
+  SkipJsonWhitespace(json, pos);
+  if (pos >= json.size() || json[pos] != '{') {
+    return JsonMemberState::Malformed;
+  }
+  ++pos;
+  SkipJsonWhitespace(json, pos);
+  if (pos < json.size() && json[pos] == '}') {
+    return JsonMemberState::Absent;
+  }
+  std::string name;
+  while (true) {
+    SkipJsonWhitespace(json, pos);
+    if (!ReadJsonString(json, pos, name)) {
+      return JsonMemberState::Malformed;
+    }
+    SkipJsonWhitespace(json, pos);
+    if (pos >= json.size() || json[pos] != ':') {
+      return JsonMemberState::Malformed;
+    }
+    ++pos;
+    SkipJsonWhitespace(json, pos);
+    if (name == key) {
+      if (pos < json.size() && json[pos] == '"') {
+        return ReadJsonString(json, pos, out) ? JsonMemberState::String : JsonMemberState::Malformed;
+      }
+      return SkipJsonValue(json, pos) ? JsonMemberState::NotString : JsonMemberState::Malformed;
+    }
+    if (!SkipJsonValue(json, pos)) {
+      return JsonMemberState::Malformed;
+    }
+    SkipJsonWhitespace(json, pos);
+    if (pos >= json.size()) {
+      return JsonMemberState::Malformed;
+    }
+    if (json[pos] == '}') {
+      return JsonMemberState::Absent;
+    }
+    if (json[pos] != ',') {
+      return JsonMemberState::Malformed;
+    }
+    ++pos;
+  }
+}
+
+// True unless the signed payload names a different value for `key` than the
+// one this client sent. A payload without the member (older servers) passes;
+// one that cannot be read does not, so a value this reader cannot decode can
+// never stand in for a match.
+bool SignedMemberMatches(const std::string &payloadJson, const std::string &key, const std::string &sent) {
+  std::string value;
+  switch (ReadTopLevelJsonString(payloadJson, key, value)) {
+  case JsonMemberState::Absent:
+  case JsonMemberState::NotString:
+    return true;
+  case JsonMemberState::String:
+    return value == sent;
+  case JsonMemberState::Malformed:
+    return false;
+  }
+  return false;
+}
+
+// Tells the API which SDK and version made the request.
+constexpr const char *kSdkIdentificationHeader = "X-AuthForge-SDK: authforge-cpp/" AUTHFORGE_SDK_VERSION;
+
 size_t CurlWriteCallback(char *ptr, size_t size, size_t nmemb, void *userdata) {
   if (userdata == nullptr) {
     return 0;
@@ -472,7 +729,15 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
     }
     std::string usedNonce = nonce;
     const std::string response = PostJson("/auth/validate", body, &usedNonce);
-    ApplySignedResponse(response, usedNonce, std::nullopt, SigningContext::Validate, false, &result);
+    // The key is passed so the response can be checked against it; nothing is
+    // stored because persistToSession is false.
+    ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Validate, false, &result);
+    return result;
+  } catch (const AuthForgeError &exc) {
+    // A response bound to another device or license explains itself in the
+    // message; errorCode stays the bare code so callers can match on it.
+    result.valid = false;
+    result.errorCode = exc.code() == "signature_mismatch" ? exc.code() : std::string(exc.what());
     return result;
   } catch (const std::exception &exc) {
     result.valid = false;
@@ -827,8 +1092,20 @@ void AuthForgeClient::ApplySignedResponse(
     throw AuthForgeError("nonce_mismatch");
   }
 
-  (void)context;
   VerifySignature(rawPayloadB64, signature);
+
+  // The server signs the HWID and license key of the request into a validate
+  // payload. Without this comparison a proxy could answer every machine with
+  // the response issued for one purchased license. Check-in payloads and
+  // older servers omit both members.
+  if (context == SigningContext::Validate) {
+    const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", hwid_);
+    const bool sameLicense = !licenseKey.has_value() || SignedMemberMatches(payloadJson, "licenseKey", *licenseKey);
+    if (!sameDevice || !sameLicense) {
+      throw AuthForgeError("signature_mismatch",
+                           "signature_mismatch: signed response is for a different device or license");
+    }
+  }
 
   const std::optional<std::string> sessionTokenOpt = ExtractJsonString(payloadJson, "sessionToken");
   const std::string sessionToken = sessionTokenOpt.has_value() ? Trim(*sessionTokenOpt) : "";
@@ -915,13 +1192,19 @@ void AuthForgeClient::ApplySignedResponse(
       keyId_ = *keyId;
     }
     sessionDataJson_ = payloadJson;
-    appVariablesJson_.clear();
+    // Activation replaces the variables (and clears them when the server
+    // sends none). A check-in payload carries no variables, so the stored
+    // ones stay unless it does bring replacements.
+    const bool activation = context == SigningContext::Validate;
     if (const std::optional<std::string> appVars = ExtractTopLevelObject(payloadJson, "appVariables"); appVars.has_value()) {
       appVariablesJson_ = *appVars;
+    } else if (activation) {
+      appVariablesJson_.clear();
     }
-    licenseVariablesJson_.clear();
     if (const std::optional<std::string> licenseVars = ExtractTopLevelObject(payloadJson, "licenseVariables"); licenseVars.has_value()) {
       licenseVariablesJson_ = *licenseVars;
+    } else if (activation) {
+      licenseVariablesJson_.clear();
     }
     authenticated_ = true;
     sessionKind_ = SessionKind::Online;
@@ -992,7 +1275,17 @@ AuthForgeClient::HttpResponse AuthForgeClient::CurlPost(const std::string &url, 
 
   std::string responseBody;
   struct curl_slist *headers = nullptr;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
+  for (const char *line : {"Content-Type: application/json", kSdkIdentificationHeader}) {
+    // curl_slist_append returns null on failure and leaves the list as it was.
+    struct curl_slist *appended = curl_slist_append(headers, line);
+    if (appended == nullptr) {
+      curl_slist_free_all(headers);
+      curl_easy_cleanup(curl);
+      response.transportError = "curl_slist_append_failed";
+      return response;
+    }
+    headers = appended;
+  }
 
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_POST, 1L);

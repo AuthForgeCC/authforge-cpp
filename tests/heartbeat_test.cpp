@@ -447,6 +447,33 @@ int main(int argc, char **argv) {
     Check(expiresIn.has_value() && *expiresIn == 1900000300, "heartbeat_success refreshes expiresIn");
   }
 
+  // 9b. Variables from login survive check-ins: heartbeat_success, like the
+  // real check-in payload, carries no appVariables / licenseVariables.
+  {
+    Harness h;
+    Access::SetNonce(*h.client, "nonce-validate-001");
+    h.Script({Signed(validateSuccess)});
+    Check(h.client->Login("KEY-0000"), "variables: login with validate_success");
+    Check(h.client->GetAppVariablesJson().value_or("") == "{\"tier\":\"pro\"}", "variables: app variables after login");
+    Check(h.client->GetLicenseVariablesJson().value_or("") == "{\"region\":\"us-east-1\"}",
+          "variables: license variables after login");
+
+    Access::SetNonce(*h.client, kHeartbeatNonce);
+    h.Script({Signed(heartbeatSuccess)});
+    for (int round = 1; round <= 2; ++round) {
+      const std::string label = "variables: check-in " + std::to_string(round);
+      Check(Access::Tick(*h.client), label + " ok");
+      Check(Access::SessionToken(*h.client) == "session.heartbeat.token", label + " refreshed the session");
+      Check(h.client->GetAppVariablesJson().value_or("") == "{\"tier\":\"pro\"}", label + " keeps app variables");
+      Check(h.client->GetLicenseVariablesJson().value_or("") == "{\"region\":\"us-east-1\"}",
+            label + " keeps license variables");
+    }
+    Check(h.recorder->Records().empty(), "variables: no callback");
+    h.client->Logout();
+    Check(!h.client->GetAppVariablesJson().has_value() && !h.client->GetLicenseVariablesJson().has_value(),
+          "variables: cleared by logout");
+  }
+
   // 10. Grace period (no online check-ins).
   {
     Harness h(authforge::OnlineHeartbeat::Off);

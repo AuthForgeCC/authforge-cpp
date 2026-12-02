@@ -299,6 +299,7 @@ int main(int argc, char **argv) {
     Check(tagEnd != std::string::npos, "kActivationRequestSdkTag terminated");
     const std::string sdkTagVersion = offlineCpp.substr(tagStart, tagEnd - tagStart);
     Check(sdkTagVersion == cmakeVersion, "kActivationRequestSdkTag matches CMake project version");
+    Check(std::string(AUTHFORGE_SDK_VERSION) == cmakeVersion, "AUTHFORGE_SDK_VERSION matches CMake project version");
     std::string requestPath = sourceDir + "activation_request_vectors.json";
     const std::string requestJson = ReadFile(requestPath);
     authforge::JsonNode requestRoot = authforge::JsonReader(requestJson).ParseDocument();
