@@ -116,7 +116,10 @@ if(AUTHFORGE_BUILD_TESTS)
   )
 
   # Same layout again: HWID v2 conformance against the shared hwid_vectors.json
-  # plus a macOS-only live check against the real ioreg output.
+  # plus a macOS-only live check against the real ioreg output, and the legacy
+  # command runner compared with 2.0.1's shell-based one through a helper that
+  # writes given bytes.
+  add_executable(legacy_command_helper tests/legacy_command_helper.cpp)
   add_executable(hwid_vectors_test tests/hwid_vectors_test.cpp authforge_sdk.cpp)
   target_include_directories(hwid_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
   target_link_libraries(hwid_vectors_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
@@ -125,7 +128,7 @@ if(AUTHFORGE_BUILD_TESTS)
   endif()
   add_test(
     NAME hwid_vectors
-    COMMAND hwid_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/hwid_vectors.json"
+    COMMAND hwid_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/hwid_vectors.json" $<TARGET_FILE:legacy_command_helper>
   )
 
   # The two tests below need no vector file and no private JSON reader, so

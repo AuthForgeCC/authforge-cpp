@@ -9,7 +9,10 @@
 // adding a JSON dependency.
 #include "../authforge_offline.cpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -17,6 +20,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace authforge {
 
@@ -34,6 +38,16 @@ struct HwidTestAccess {
   }
   static std::optional<std::string> ParseRegQueryMachineGuid(const std::string &output) {
     return AuthForgeClient::ParseRegQueryMachineGuid(output);
+  }
+  static std::optional<std::string> ReadOsMachineId(std::string &reason) {
+    return AuthForgeClient::ReadOsMachineId(reason);
+  }
+  static std::string RunLegacyCommand(const std::string &program, const std::vector<std::string> &args,
+                                      std::chrono::milliseconds limit) {
+    return AuthForgeClient::RunLegacyCommand(program, args, limit);
+  }
+  static std::string LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero) {
+    return AuthForgeClient::LegacyCommandOutput(raw, started, exitedZero);
   }
 };
 
@@ -85,6 +99,130 @@ const JsonNode &Array(const JsonNode &root, const std::string &key) {
     throw std::runtime_error("vectors missing non-empty array: " + key);
   }
   return *node;
+}
+
+// 2.0.1's RunCommand and the whitespace helper it used, verbatim: the legacy
+// fingerprint went through the shell and fgets.
+std::string OldJoinAndCompactWhitespace(const std::string &input) {
+  std::string out;
+  out.reserve(input.size());
+  bool inSpace = false;
+  for (unsigned char ch : input) {
+    if (std::isspace(ch) != 0) {
+      inSpace = true;
+      continue;
+    }
+    if (inSpace && !out.empty()) {
+      out.push_back(' ');
+    }
+    inSpace = false;
+    out.push_back(static_cast<char>(ch));
+  }
+  return out;
+}
+
+std::string OldRunCommand(const std::string &command) {
+#ifdef _WIN32
+  const std::string wrapped = command + " 2>NUL";
+  FILE *pipe = _popen(wrapped.c_str(), "r");
+#else
+  const std::string wrapped = command + " 2>/dev/null";
+  FILE *pipe = popen(wrapped.c_str(), "r");
+#endif
+  if (pipe == nullptr) {
+    return "unavailable";
+  }
+
+  std::string output;
+  std::array<char, 256> buffer{};
+  while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
+    output += buffer.data();
+  }
+
+#ifdef _WIN32
+  const int rc = _pclose(pipe);
+#else
+  const int rc = pclose(pipe);
+#endif
+  if (rc != 0 && output.empty()) {
+    return "unavailable";
+  }
+
+  const std::string compact = OldJoinAndCompactWhitespace(output);
+  if (compact.empty()) {
+    return "empty";
+  }
+  return compact.substr(0, std::min<std::size_t>(compact.size(), 256));
+}
+
+std::string Hex(const std::string &bytes) {
+  if (bytes.empty()) {
+    return "-";
+  }
+  static const char *digits = "0123456789abcdef";
+  std::string out;
+  for (unsigned char ch : bytes) {
+    out.push_back(digits[ch >> 4]);
+    out.push_back(digits[ch & 0x0f]);
+  }
+  return out;
+}
+
+// The legacy runner (no shell, a deadline) derives exactly what 2.0.1's
+// shell-based runner derived from the same output, so legacy HWIDs do not
+// change.
+void TestLegacyCommandRunner(const std::string &helper) {
+  struct Case {
+    std::string name;
+    std::string bytes;
+    int status;
+    long repeat;
+    std::optional<std::string> expect; // checked on every platform when set
+  };
+  const std::string nul(1, '\0');
+  const std::vector<Case> cases = {
+      {"wmic-like", "SerialNumber  \r\r\nABC123  \r\r\n\r\r\n", 0, 1, std::string("SerialNumber ABC123")},
+      {"lone cr", "A\r\nB\rC\n", 0, 1, std::string("A B C")},
+      {"ctrl-z", "AB\x1A" "CD\n", 0, 1, std::nullopt},
+      {"nul in a line", "AB" + nul + "CD\nEF" + nul + "GH", 0, 1, std::string("ABEF")},
+      {"fgets piece boundary", std::string(253, 'a') + nul + "CB\n", 0, 1, std::string(253, 'a') + "B"},
+      {"utf-16 output", std::string("S\0N\0\r\0\n\0" "1\0", 10), 0, 1, std::string("S")},
+      {"only whitespace", "\r\n\r\n  \t\n", 0, 1, std::string("empty")},
+      {"no output", "", 0, 1, std::string("empty")},
+      {"no output, status 3", "", 3, 1, std::string("unavailable")},
+      {"output, status 3", "hello\n", 3, 1, std::string("hello")},
+      {"long output", "0123456789 ", 0, 20000, std::nullopt},
+      {"crlf across buffers", "x\r\n", 0, 3000, std::nullopt},
+  };
+  for (const Case &c : cases) {
+    const std::vector<std::string> args = {Hex(c.bytes), std::to_string(c.status), std::to_string(c.repeat)};
+    std::string command = "\"" + helper + "\"";
+    for (const std::string &arg : args) {
+      command += " " + arg;
+    }
+    const std::string before = OldRunCommand(command);
+    const std::string now = HwidTestAccess::RunLegacyCommand(helper, args, std::chrono::seconds(10));
+    Check(now == before, "legacy runner/" + c.name + ": got \"" + now + "\", 2.0.1 got \"" + before + "\"");
+    if (c.expect.has_value()) {
+      Check(now == *c.expect, "legacy runner/" + c.name + ": got \"" + now + "\", want \"" + *c.expect + "\"");
+    }
+  }
+#ifdef _WIN32
+  Check(HwidTestAccess::LegacyCommandOutput("AB\x1A" "CD", true, true) == "AB", "legacy output: Ctrl+Z ends the stream on Windows");
+#else
+  Check(HwidTestAccess::LegacyCommandOutput("AB\x1A" "CD", true, true) == "AB\x1A" "CD", "legacy output: Ctrl+Z is a byte elsewhere");
+#endif
+  Check(HwidTestAccess::LegacyCommandOutput("serial", false, false) == "unavailable", "legacy output: not started");
+
+  // A program that is not there, and one that outlives the deadline.
+  Check(HwidTestAccess::RunLegacyCommand(helper + "-missing", {}, std::chrono::seconds(10)) == "unavailable",
+        "legacy runner: a missing program is unavailable");
+  const auto started = std::chrono::steady_clock::now();
+  const std::string slow =
+      HwidTestAccess::RunLegacyCommand(helper, {Hex("serial\n"), "0", "1", "8"}, std::chrono::seconds(1));
+  const auto took = std::chrono::steady_clock::now() - started;
+  Check(slow == "unavailable", "legacy runner: past the deadline is unavailable (got \"" + slow + "\")");
+  Check(took < std::chrono::seconds(5), "legacy runner: the deadline stops the program");
 }
 
 #if defined(__APPLE__)
@@ -157,12 +295,36 @@ int main(int argc, char **argv) {
     };
 
     // hwidOverride is still sent verbatim (trimmed).
-    Check(makeClient("  my-override  ")->GetHwid() == "my-override", "hwidOverride is used verbatim");
+    const auto overridden = makeClient("  my-override  ");
+    Check(overridden->GetHwid() == "my-override", "hwidOverride is used verbatim");
+    Check(overridden->GetHwidSource() == "override", "GetHwidSource() is override");
 
-    const std::string first = makeClient("")->GetHwid();
+    const auto client = makeClient("");
+    const std::string first = client->GetHwid();
     const std::string second = makeClient("")->GetHwid();
     Check(first.size() == 64, "HWID is 64 hex chars");
     Check(first == second, "HWID is stable across clients");
+
+    std::string reason;
+    const std::optional<std::string> osMachineId = HwidTestAccess::ReadOsMachineId(reason);
+    const std::string source = client->GetHwidSource();
+    std::cout << "HWID source on this machine: " << source << (reason.empty() ? "" : " (" + reason + ")") << "\n";
+    if (osMachineId.has_value()) {
+      Check(source == "machine-id", "GetHwidSource() is machine-id when the OS machine id can be read");
+      Check(first == HwidTestAccess::HwidFromMachineId(appId, *osMachineId), "HWID comes from the OS machine id");
+    } else {
+      Check(source == "legacy" && !reason.empty(), "GetHwidSource() is legacy, with a reason, without a machine id");
+    }
+#if defined(_WIN32) || defined(__APPLE__)
+    // MachineGuid and IOPlatformUUID are always there.
+    Check(osMachineId.has_value(), "the OS machine id can be read here (" + reason + ")");
+#endif
+
+    if (argc > 2) {
+      TestLegacyCommandRunner(argv[2]);
+    } else {
+      Check(false, "legacy runner: helper path argument missing");
+    }
 
 #if defined(__APPLE__)
     const std::optional<std::string> raw = HwidTestAccess::ParseIoregPlatformUuid(RealIoregOutput());

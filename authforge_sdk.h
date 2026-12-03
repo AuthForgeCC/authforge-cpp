@@ -408,6 +408,13 @@ public:
   /// `.authforge` file can be bound to it.
   const std::string &GetHwid() const noexcept { return hwid_; }
 
+  /// Where GetHwid() comes from: "machine-id" (the OS machine id: macOS
+  /// IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid), "legacy"
+  /// (the pre-2.0 MAC + CPU + disk fingerprint, used only when no machine id
+  /// can be read; the constructor then writes the reason to stderr) or
+  /// "override" (hwidOverride).
+  const std::string &GetHwidSource() const noexcept { return hwidSource_; }
+
   /// Build an activation request (`.authforge-request`) for this machine.
   /// No network, no session, no app secret. machineName is omitted unless
   /// options.includeMachineName is true.
@@ -569,10 +576,11 @@ private:
   // machineId is the normalized OS machine id (macOS IOPlatformUUID, Linux
   // /etc/machine-id, Windows MachineGuid) or "legacy:" + the legacy
   // fingerprint when none can be read. Identical across every AuthForge SDK;
-  // pinned by hwid_vectors.json. Never throws.
-  std::string ComputeHwid() const;
-  /// First valid OS machine id, normalized; std::nullopt when none.
-  static std::optional<std::string> ReadOsMachineId() noexcept;
+  // pinned by hwid_vectors.json.
+  /// First valid OS machine id, normalized; std::nullopt (and why in
+  /// `reason`) when none. macOS runs /usr/sbin/ioreg with a 2 s deadline and
+  /// once more with 5 s when that fails.
+  static std::optional<std::string> ReadOsMachineId(std::string &reason) noexcept;
   /// sha256 hex of "authforge-hwid-v2|" + appId + "|" + machineId (machineId as given).
   static std::string HwidFromMachineId(const std::string &appId, const std::string &machineId);
   /// Trim ASCII whitespace and lowercase; std::nullopt unless 8..128 chars of
@@ -590,7 +598,20 @@ private:
   std::string SafeMacAddress() const;
   std::string SafeCpuInfo() const;
   std::string SafeDiskSerial() const;
-  std::string RunCommand(const std::string &command) const;
+  /// Runs `program` (an absolute path) with `args`, without a shell, with
+  /// stdin and stderr on the null device, no console window on Windows and a
+  /// deadline (10 s unless a test passes another), and returns
+  /// LegacyCommandOutput of its stdout ("unavailable" past the deadline).
+  static std::string RunLegacyCommand(const std::string &program, const std::vector<std::string> &args,
+                                      std::chrono::milliseconds limit = std::chrono::seconds(10));
+  /// The value 2.0.1 derived from a command's stdout, which it read through
+  /// _popen/popen and fgets: on Windows text mode (CR LF -> LF, Ctrl+Z ends
+  /// the stream), each fgets piece (a line, at most 255 bytes) up to its
+  /// first NUL, then whitespace compacted and cut to 256 characters;
+  /// "unavailable" when the program did not run, or exited non-zero with no
+  /// output, and "empty" when nothing is left. Kept byte for byte so legacy
+  /// HWIDs do not change.
+  static std::string LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero);
 
   static bool ExtractJsonValue(const std::string &json, const std::string &key, JsonValue &outValue);
   static std::optional<std::string> ExtractJsonString(const std::string &json, const std::string &key);
@@ -664,6 +685,8 @@ private:
   bool authenticated_ = false;
   SessionKind sessionKind_ = SessionKind::None;
   std::string hwid_;
+  // "machine-id", "legacy" or "override".
+  std::string hwidSource_;
   std::optional<OfflineLicense> offlineLicense_;
   std::optional<AuthForgeFailure> lastFailure_;
   std::unordered_set<std::string> knownServerErrors_ = {

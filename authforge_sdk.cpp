@@ -46,6 +46,9 @@
 #if defined(__APPLE__)
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -724,7 +727,22 @@ AuthForgeClient::AuthForgeClient(
   }
 
   const std::string trimmedOverride = Trim(hwidOverride);
-  hwid_ = trimmedOverride.empty() ? ComputeHwid() : trimmedOverride;
+  if (!trimmedOverride.empty()) {
+    hwid_ = trimmedOverride;
+    hwidSource_ = "override";
+  } else {
+    std::string reason;
+    if (const std::optional<std::string> machineId = ReadOsMachineId(reason); machineId.has_value()) {
+      hwid_ = HwidFromMachineId(appId_, *machineId);
+      hwidSource_ = "machine-id";
+    } else {
+      // The fallback is a different identity for the same machine: say so.
+      std::cerr << "AuthForge: could not read the OS machine id (" << reason
+                << "); using the legacy fingerprint as the HWID\n";
+      hwid_ = HwidFromMachineId(appId_, "legacy:" + ComputeLegacyFingerprint());
+      hwidSource_ = "legacy";
+    }
+  }
 
   // The server clamps the session TTL to 1h..7d (24h when not requested). A
   // background check at least half a TTL apart can miss the whole refresh
@@ -1693,19 +1711,158 @@ bool IsRegexSpace(char ch) {
   return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
 }
 
-#if defined(__APPLE__)
-// Runs /usr/sbin/ioreg directly (no shell) and returns its full stdout, or
-// std::nullopt on spawn failure, a 2 s timeout or a non-zero exit.
-std::optional<std::string> RunIoregPlatformExpert() {
+// A program run directly (no shell) with a deadline.
+struct ProcessRun {
+  bool started = false;
+  bool timedOut = false;
+  // False when the exit status could not be collected (POSIX: the app
+  // ignores SIGCHLD, so waitpid fails with ECHILD).
+  bool statusKnown = false;
+  bool exitedZero = false;
+  long long exitCode = -1;
+  std::string output;
+};
+
+#if defined(_WIN32)
+std::wstring Utf8ToWide(const std::string &value) {
+  if (value.empty()) {
+    return std::wstring();
+  }
+  const int size = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
+  std::wstring out(static_cast<std::size_t>(size > 0 ? size : 0), L'\0');
+  if (size > 0) {
+    MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size);
+  }
+  return out;
+}
+
+std::string WideToUtf8(const std::wstring &value) {
+  if (value.empty()) {
+    return std::string();
+  }
+  const int size =
+      WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+  std::string out(static_cast<std::size_t>(size > 0 ? size : 0), '\0');
+  if (size > 0) {
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), size, nullptr, nullptr);
+  }
+  return out;
+}
+
+// CreateProcessW with stdout on a pipe, stdin and stderr on NUL and no
+// console window. `args` are plain tokens (no spaces or quotes).
+ProcessRun RunProcess(const std::string &program, const std::vector<std::string> &args,
+                      std::chrono::milliseconds limit) {
+  ProcessRun run;
+  const std::wstring path = Utf8ToWide(program);
+  std::wstring commandLine = L"\"" + path + L"\"";
+  for (const std::string &arg : args) {
+    commandLine += L" " + Utf8ToWide(arg);
+  }
+  std::vector<wchar_t> mutableCommandLine(commandLine.begin(), commandLine.end());
+  mutableCommandLine.push_back(L'\0');
+
+  SECURITY_ATTRIBUTES inheritable{};
+  inheritable.nLength = sizeof(inheritable);
+  inheritable.bInheritHandle = TRUE;
+  HANDLE readEnd = nullptr;
+  HANDLE writeEnd = nullptr;
+  if (!CreatePipe(&readEnd, &writeEnd, &inheritable, 0)) {
+    return run;
+  }
+  SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+  HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
+                           OPEN_EXISTING, 0, nullptr);
+
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = nul;
+  startup.hStdOutput = writeEnd;
+  startup.hStdError = nul;
+  PROCESS_INFORMATION process{};
+  const BOOL created = CreateProcessW(path.c_str(), mutableCommandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                      nullptr, nullptr, &startup, &process);
+  CloseHandle(writeEnd);
+  if (nul != INVALID_HANDLE_VALUE) {
+    CloseHandle(nul);
+  }
+  if (!created) {
+    CloseHandle(readEnd);
+    return run;
+  }
+  run.started = true;
+  CloseHandle(process.hThread);
+
+  // Poll instead of blocking in ReadFile: a handle inherited by another
+  // process must not keep this read open past the deadline.
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  std::array<char, 4096> buffer{};
+  bool exited = false;
+  for (;;) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(readEnd, nullptr, 0, nullptr, &available, nullptr)) {
+      break; // every writer closed the pipe
+    }
+    if (available > 0) {
+      DWORD got = 0;
+      const DWORD wanted = available < buffer.size() ? available : static_cast<DWORD>(buffer.size());
+      if (!ReadFile(readEnd, buffer.data(), wanted, &got, nullptr) || got == 0) {
+        break;
+      }
+      run.output.append(buffer.data(), got);
+      if (!exited && std::chrono::steady_clock::now() >= deadline) {
+        run.timedOut = true;
+        break;
+      }
+      continue;
+    }
+    if (exited) {
+      break;
+    }
+    if (WaitForSingleObject(process.hProcess, 10) == WAIT_OBJECT_0) {
+      exited = true; // one more pass drains what is left
+      continue;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      run.timedOut = true;
+      break;
+    }
+  }
+  if (!exited && !run.timedOut) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    const DWORD wait = left.count() > 0 ? static_cast<DWORD>(left.count()) : 0;
+    run.timedOut = WaitForSingleObject(process.hProcess, wait) != WAIT_OBJECT_0;
+  }
+  if (run.timedOut) {
+    TerminateProcess(process.hProcess, 1);
+    WaitForSingleObject(process.hProcess, 1000);
+  } else {
+    DWORD code = 1;
+    if (GetExitCodeProcess(process.hProcess, &code)) {
+      run.statusKnown = true;
+      run.exitCode = static_cast<long long>(code);
+      run.exitedZero = code == 0;
+    }
+  }
+  CloseHandle(process.hProcess);
+  CloseHandle(readEnd);
+  return run;
+}
+#elif defined(__linux__) || defined(__APPLE__)
+// posix_spawn with stdout on a pipe and stdin and stderr on /dev/null.
+ProcessRun RunProcess(const std::string &program, const std::vector<std::string> &args,
+                      std::chrono::milliseconds limit) {
+  ProcessRun run;
   int fds[2];
   if (pipe(fds) != 0) {
-    return std::nullopt;
+    return run;
   }
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0) {
     close(fds[0]);
     close(fds[1]);
-    return std::nullopt;
+    return run;
   }
   posix_spawn_file_actions_addclose(&actions, fds[0]);
   posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
@@ -1713,32 +1870,36 @@ std::optional<std::string> RunIoregPlatformExpert() {
   posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 
-  char arg0[] = "/usr/sbin/ioreg";
-  char arg1[] = "-rd1";
-  char arg2[] = "-c";
-  char arg3[] = "IOPlatformExpertDevice";
-  char *argv[] = {arg0, arg1, arg2, arg3, nullptr};
+  std::vector<std::string> storage;
+  storage.push_back(program);
+  storage.insert(storage.end(), args.begin(), args.end());
+  std::vector<char *> argv;
+  for (std::string &arg : storage) {
+    argv.push_back(arg.data());
+  }
+  argv.push_back(nullptr);
   pid_t pid = 0;
-  const int spawnRc = posix_spawn(&pid, arg0, &actions, nullptr, argv, environ);
+  const int spawnRc = posix_spawn(&pid, program.c_str(), &actions, nullptr, argv.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
   close(fds[1]);
   if (spawnRc != 0) {
     close(fds[0]);
-    return std::nullopt;
+    return run;
   }
+  run.started = true;
 
-  std::string output;
-  bool timedOut = false;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  const auto millisecondsLeft = [&deadline]() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+  };
   std::array<char, 4096> buffer{};
   for (;;) {
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now()).count();
+    const auto remaining = millisecondsLeft();
     if (remaining <= 0) {
-      timedOut = true;
+      run.timedOut = true;
       break;
     }
-    struct pollfd pfd{};
+    struct pollfd pfd {};
     pfd.fd = fds[0];
     pfd.events = POLLIN;
     const int ready = poll(&pfd, 1, static_cast<int>(remaining));
@@ -1746,34 +1907,55 @@ std::optional<std::string> RunIoregPlatformExpert() {
       if (errno == EINTR) {
         continue;
       }
-      timedOut = true;
+      run.timedOut = true;
       break;
     }
     if (ready == 0) {
-      timedOut = true;
+      run.timedOut = true;
       break;
     }
     const ssize_t n = read(fds[0], buffer.data(), buffer.size());
     if (n > 0) {
-      output.append(buffer.data(), static_cast<std::size_t>(n));
+      run.output.append(buffer.data(), static_cast<std::size_t>(n));
     } else if (n == 0) {
       break;
     } else if (errno != EINTR) {
-      timedOut = true;
+      run.timedOut = true;
       break;
     }
   }
   close(fds[0]);
-  if (timedOut) {
-    kill(pid, SIGKILL);
-  }
+
   int status = 0;
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  if (!run.timedOut) {
+    // stdout is closed; the program still has until the deadline to exit.
+    for (;;) {
+      const pid_t done = waitpid(pid, &status, WNOHANG);
+      if (done == pid) {
+        run.statusKnown = true;
+        break;
+      }
+      if (done < 0 && errno != EINTR) {
+        break;
+      }
+      if (millisecondsLeft() <= 0) {
+        run.timedOut = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
   }
-  if (timedOut || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    return std::nullopt;
+  if (run.timedOut) {
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return run;
   }
-  return output;
+  if (run.statusKnown) {
+    run.exitedZero = status == 0;
+    run.exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  }
+  return run;
 }
 #endif
 
@@ -1882,19 +2064,48 @@ std::optional<std::string> AuthForgeClient::ParseRegQueryMachineGuid(const std::
   return std::nullopt;
 }
 
-std::optional<std::string> AuthForgeClient::ReadOsMachineId() noexcept {
+std::optional<std::string> AuthForgeClient::ReadOsMachineId(std::string &reason) noexcept {
   try {
 #if defined(__APPLE__)
-    const std::optional<std::string> output = RunIoregPlatformExpert();
-    if (!output.has_value()) {
+    const std::vector<std::string> args = {"-rd1", "-c", "IOPlatformExpertDevice"};
+    // An unknown exit status (the app ignores SIGCHLD) counts as success, as
+    // it did in 2.0.1.
+    const auto ran = [](const ProcessRun &run) {
+      return run.started && !run.timedOut && (!run.statusKnown || run.exitedZero);
+    };
+    ProcessRun run = RunProcess("/usr/sbin/ioreg", args, std::chrono::seconds(2));
+    if (!ran(run)) {
+      // A loaded machine at login can take longer than 2 s: one more try.
+      run = RunProcess("/usr/sbin/ioreg", args, std::chrono::seconds(5));
+    }
+    if (!run.started) {
+      reason = "/usr/sbin/ioreg could not be started";
       return std::nullopt;
     }
-    const std::optional<std::string> raw = ParseIoregPlatformUuid(*output);
-    return raw.has_value() ? NormalizeMachineId(*raw) : std::nullopt;
+    if (run.timedOut) {
+      reason = "/usr/sbin/ioreg did not finish within 5 s";
+      return std::nullopt;
+    }
+    if (!ran(run)) {
+      reason = "/usr/sbin/ioreg exited with status " + std::to_string(run.exitCode);
+      return std::nullopt;
+    }
+    const std::optional<std::string> raw = ParseIoregPlatformUuid(run.output);
+    if (!raw.has_value()) {
+      reason = "ioreg reported no IOPlatformUUID";
+      return std::nullopt;
+    }
+    std::optional<std::string> id = NormalizeMachineId(*raw);
+    if (!id.has_value()) {
+      reason = "IOPlatformUUID is not a valid machine id";
+    }
+    return id;
 #elif defined(__linux__)
+    std::string problems;
     for (const char *path : {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
       std::ifstream file(path, std::ios::in | std::ios::binary);
       if (!file) {
+        problems += (problems.empty() ? "" : "; ") + std::string(path) + " cannot be read";
         continue;
       }
       std::ostringstream content;
@@ -1902,7 +2113,9 @@ std::optional<std::string> AuthForgeClient::ReadOsMachineId() noexcept {
       if (std::optional<std::string> id = NormalizeMachineId(content.str()); id.has_value()) {
         return id;
       }
+      problems += (problems.empty() ? "" : "; ") + std::string(path) + " is not a valid machine id";
     }
+    reason = problems;
     return std::nullopt;
 #elif defined(_WIN32)
     char buffer[256] = {};
@@ -1910,24 +2123,23 @@ std::optional<std::string> AuthForgeClient::ReadOsMachineId() noexcept {
     const LONG rc = RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid",
                                  RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, buffer, &size);
     if (rc != ERROR_SUCCESS) {
+      reason = "HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid could not be read (error " + std::to_string(rc) + ")";
       return std::nullopt;
     }
     buffer[sizeof(buffer) - 1] = '\0';
-    return NormalizeMachineId(std::string(buffer));
+    std::optional<std::string> id = NormalizeMachineId(std::string(buffer));
+    if (!id.has_value()) {
+      reason = "MachineGuid is not a valid machine id";
+    }
+    return id;
 #else
+    reason = "no machine id source is known on this platform";
     return std::nullopt;
 #endif
   } catch (...) {
+    reason = "unexpected error";
     return std::nullopt;
   }
-}
-
-std::string AuthForgeClient::ComputeHwid() const {
-  std::optional<std::string> machineId = ReadOsMachineId();
-  if (!machineId.has_value()) {
-    machineId = "legacy:" + ComputeLegacyFingerprint();
-  }
-  return HwidFromMachineId(appId_, *machineId);
 }
 
 std::string AuthForgeClient::ComputeLegacyFingerprint() const {
@@ -2086,12 +2298,27 @@ std::string AuthForgeClient::SafeCpuInfo() const {
 
 std::string AuthForgeClient::SafeDiskSerial() const {
   try {
+    // 2.0.1 ran these through the shell, which found them on PATH; they run
+    // directly now, from where the shell found them, with the same arguments.
 #ifdef _WIN32
-    return RunCommand("wmic diskdrive get serialnumber");
+    std::wstring system(MAX_PATH, L'\0');
+    const UINT length = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+    if (length == 0 || length >= system.size()) {
+      return "unavailable";
+    }
+    system.resize(length);
+    // WMIC is no longer installed by default on current Windows 11 builds;
+    // the value is then "unavailable", as it was in 2.0.1.
+    return RunLegacyCommand(WideToUtf8(system) + "\\wbem\\WMIC.exe", {"diskdrive", "get", "serialnumber"});
 #elif defined(__linux__)
-    return RunCommand("lsblk -ndo SERIAL");
+    for (const char *path : {"/usr/bin/lsblk", "/bin/lsblk", "/usr/sbin/lsblk", "/sbin/lsblk"}) {
+      if (access(path, X_OK) == 0) {
+        return RunLegacyCommand(path, {"-ndo", "SERIAL"});
+      }
+    }
+    return "unavailable";
 #elif defined(__APPLE__)
-    return RunCommand("system_profiler SPStorageDataType");
+    return RunLegacyCommand("/usr/sbin/system_profiler", {"SPStorageDataType"});
 #else
     return "disk-unavailable";
 #endif
@@ -2100,30 +2327,60 @@ std::string AuthForgeClient::SafeDiskSerial() const {
   }
 }
 
-std::string AuthForgeClient::RunCommand(const std::string &command) const {
-#ifdef _WIN32
-  const std::string wrapped = command + " 2>NUL";
-  FILE *pipe = _popen(wrapped.c_str(), "r");
-#else
-  const std::string wrapped = command + " 2>/dev/null";
-  FILE *pipe = popen(wrapped.c_str(), "r");
-#endif
-  if (pipe == nullptr) {
+std::string AuthForgeClient::RunLegacyCommand(const std::string &program, const std::vector<std::string> &args,
+                                              std::chrono::milliseconds limit) {
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+  const ProcessRun run = RunProcess(program, args, limit);
+  if (run.timedOut) {
     return "unavailable";
   }
-
-  std::string output;
-  std::array<char, 256> buffer{};
-  while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-    output += buffer.data();
-  }
-
-#ifdef _WIN32
-  const int rc = _pclose(pipe);
+  return LegacyCommandOutput(run.output, run.started, run.exitedZero);
 #else
-  const int rc = pclose(pipe);
+  (void)program;
+  (void)args;
+  (void)limit;
+  return "unavailable";
 #endif
-  if (rc != 0 && output.empty()) {
+}
+
+std::string AuthForgeClient::LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero) {
+  if (!started) {
+    return "unavailable";
+  }
+#ifdef _WIN32
+  // _popen opened the pipe in text mode: CR LF became LF and Ctrl+Z ended
+  // the stream.
+  std::string stream;
+  stream.reserve(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '\x1A') {
+      break;
+    }
+    if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') {
+      continue;
+    }
+    stream.push_back(raw[i]);
+  }
+#else
+  const std::string &stream = raw;
+#endif
+  // fgets into a 256-byte buffer returned pieces of at most 255 bytes, each
+  // ending after a LF, and `output += buffer.data()` kept each piece up to
+  // its first NUL.
+  std::string output;
+  std::size_t pos = 0;
+  while (pos < stream.size()) {
+    std::size_t end = pos;
+    while (end < stream.size() && end - pos < 255) {
+      if (stream[end++] == '\n') {
+        break;
+      }
+    }
+    const std::size_t nul = stream.find('\0', pos);
+    output.append(stream, pos, (nul < end ? nul : end) - pos);
+    pos = end;
+  }
+  if (!exitedZero && output.empty()) {
     return "unavailable";
   }
 
