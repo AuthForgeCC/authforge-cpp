@@ -1027,7 +1027,7 @@ void AuthForgeClient::StartHeartbeatOnce() {
     std::thread previous;
     {
       std::lock_guard<std::mutex> guard(lock_);
-      if (heartbeatStarted_ || sessionKind_ == SessionKind::Offline) {
+      if (heartbeatStarted_ || sessionKind_ == SessionKind::Offline || !heartbeatTimerEnabled_) {
         return;
       }
       if (!heartbeatThread_.joinable()) {

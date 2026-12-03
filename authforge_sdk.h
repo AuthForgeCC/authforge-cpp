@@ -672,6 +672,9 @@ private:
 
   mutable std::mutex lock_;
   bool heartbeatStarted_;
+  // Test seam: false keeps Login() from starting the background thread, so
+  // a test runs each check itself (HeartbeatTick).
+  bool heartbeatTimerEnabled_ = true;
   std::thread heartbeatThread_;
   std::condition_variable heartbeatCv_;
   std::shared_ptr<HeartbeatControl> heartbeatControl_;

@@ -145,6 +145,15 @@ if(AUTHFORGE_BUILD_TESTS)
     COMMAND hwid_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/hwid_vectors.json" $<TARGET_FILE:legacy_command_helper>
   )
 
+  # The shared session scenarios (session_scenario_vectors.json): a fake
+  # server on 127.0.0.1 answers through the real libcurl transport with
+  # sessions signed by the scenario key, on the client's test clocks.
+  authforge_add_test_executable(session_scenarios_test tests/session_scenarios_test.cpp authforge_sdk.cpp)
+  add_test(
+    NAME session_scenarios
+    COMMAND session_scenarios_test "${CMAKE_CURRENT_SOURCE_DIR}/session_scenario_vectors.json"
+  )
+
   # The tests below need no private JSON reader, so they compile both SDK
   # sources instead of including authforge_offline.cpp.
 
