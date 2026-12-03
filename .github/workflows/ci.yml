@@ -19,7 +19,14 @@ jobs:
       VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # windows-11-arm: GitHub's hosted Windows on Arm64 runner (public
+        # repositories), so the ARM64 build is compiled and tested too.
+        os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
+        include:
+          - os: windows-latest
+            triplet: x64-windows
+          - os: windows-11-arm
+            triplet: arm64-windows
     runs-on: ${{ matrix.os }}
     steps:
       # Pinned to a commit; the comment names the release. Dependabot updates both.
@@ -32,14 +39,14 @@ jobs:
         run: brew install openssl curl libsodium
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
-        run: vcpkg install openssl:x64-windows curl:x64-windows libsodium:x64-windows
+        run: vcpkg install openssl:${{ matrix.triplet }} curl:${{ matrix.triplet }} libsodium:${{ matrix.triplet }}
       - name: Configure
         shell: bash
         run: |
           extra=()
           if [ "$RUNNER_OS" = "Windows" ]; then
             root="${VCPKG_INSTALLATION_ROOT:-C:/vcpkg}"
-            extra+=("-DCMAKE_TOOLCHAIN_FILE=${root}/scripts/buildsystems/vcpkg.cmake")
+            extra+=("-DCMAKE_TOOLCHAIN_FILE=${root}/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}")
           fi
           cmake -S . -B build -DAUTHFORGE_BUILD_VECTOR_GENERATOR=OFF -DAUTHFORGE_BUILD_TESTS=ON "${extra[@]}"
       - name: Activation request SDK tag matches CMake version
@@ -54,5 +61,5 @@ jobs:
           fi
       - name: Build
         run: cmake --build build --config Release
-      - name: Offline license file and heartbeat tests (ctest)
+      - name: Tests (ctest)
         run: ctest --test-dir build -C Release --output-on-failure

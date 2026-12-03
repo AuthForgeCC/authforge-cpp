@@ -28,6 +28,15 @@ jobs:
             echo "Tag v$TAG does not match kActivationRequestSdkTag cpp/$SDK_TAG"
             exit 1
           fi
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev libsodium-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -DAUTHFORGE_BUILD_VECTOR_GENERATOR=OFF -DAUTHFORGE_BUILD_TESTS=ON
+          cmake --build build --config Release
+      # A tag whose tests fail is not released.
+      - name: Tests (ctest)
+        run: ctest --test-dir build -C Release --output-on-failure
       - name: Create source archive
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
