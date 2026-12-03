@@ -781,6 +781,238 @@ int main(int argc, char **argv) {
     FinishesWithin([&]() { h.client.reset(); }, std::chrono::seconds(5), "destructor interrupts the interval wait");
   }
 
+  // 16. Renewal (autoRenew on) with the clocks under test control. Seeded
+  // sessions last 3600 s; the interval is 900 s, so the default mode's
+  // refresh window is max(3600 / 5, 2 * 900) = 1800 s.
+  const std::string renewed = "session.validate.token";
+  using Paths = std::vector<std::string>;
+  {
+    // Online: a check-in answered session_expired renews in the same tick;
+    // the renewal's variables replace the (absent) old ones.
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    Access::SetNonces(*h.client, {kHeartbeatNonce, "nonce-validate-001"});
+    h.Script({Failed(401, "session_expired"), Signed(validateSuccess)});
+    Check(Access::Tick(*h.client), "online renew: tick ok");
+    Check(h.server->Paths() == Paths{"/auth/heartbeat", "/auth/renew"}, "online renew: check-in, then renewal");
+    Check(h.recorder->Records().empty(), "online renew: nothing reported");
+    Check(Access::SessionToken(*h.client) == renewed, "online renew: renewed token stored");
+    Check(h.client->GetAppVariablesJson().value_or("") == "{\"tier\":\"pro\"}", "online renew: variables from renewal");
+    Check(h.client->IsAuthenticated(), "online renew: authenticated");
+    const auto bodies = h.Bodies();
+    Check(bodies.size() == 2 && bodies[1].find("\"appSecret\":\"secret-test\"") != std::string::npos &&
+              bodies[1].find("\"licenseKey\":\"KEY-SEED\"") != std::string::npos &&
+              bodies[1].find("\"hwid\":\"hwid-test\"") != std::string::npos &&
+              bodies[1].find("\"nonce\":\"nonce-validate-001\"") != std::string::npos &&
+              bodies[1].find("sessionToken") == std::string::npos && bodies[1].find("ttlSeconds") == std::string::npos,
+          "online renew: renewal body (got " + (bodies.size() == 2 ? bodies[1] : std::string()) + ")");
+  }
+  {
+    // Online: a transient check-in failure once the lifetime has run out
+    // renews before it becomes session_expired.
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.clock->Advance(3700, 3700);
+    Access::SetNonces(*h.client, {kHeartbeatNonce, "nonce-validate-001"});
+    h.Script({Http(503, "Service Unavailable"), Signed(validateSuccess)});
+    Check(Access::Tick(*h.client), "online lapsed renew: tick ok");
+    Check(h.server->Paths() == Paths{"/auth/heartbeat", "/auth/renew"}, "online lapsed renew: check-in, then renewal");
+    Check(h.recorder->Records().empty() && h.client->IsAuthenticated(), "online lapsed renew: silent, authenticated");
+  }
+  {
+    // Online: a transient renewal failure keeps a live session and is
+    // reported like a transient check-in failure.
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.Script({Failed(401, "session_expired"), Failed(500, "system_error")});
+    Check(Access::Tick(*h.client), "online renew transient: tick keeps running");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].reason == "heartbeat_failed" && records[0].code == "system_error" &&
+              records[0].transient,
+          "online renew transient: reported as a transient check-in failure");
+    Check(h.client->IsAuthenticated(), "online renew transient: session kept");
+  }
+  {
+    // Online: the same once the lifetime has run out ends the session.
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.clock->Advance(3700, 3700);
+    h.Script({Http(503, "Service Unavailable"), Failed(500, "system_error")});
+    Check(!Access::Tick(*h.client), "online renew lapsed transient: tick stops");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "session_expired" && !records[0].transient,
+          "online renew lapsed transient: session_expired reported");
+    Check(h.client->GetSessionKind() == authforge::SessionKind::None, "online renew lapsed transient: session ended");
+  }
+  {
+    // Online: a definitive renewal answer ends the session with that code.
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.Script({Failed(401, "session_expired"), Failed(403, "hwid_mismatch")});
+    Check(!Access::Tick(*h.client), "online renew refused: tick stops");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "hwid_mismatch", "online renew refused: hwid_mismatch reported");
+    Check(!h.client->IsAuthenticated(), "online renew refused: logged out");
+  }
+  {
+    // A Logout() while the renewal is in flight discards its answer.
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    Access::SetNonces(*h.client, {kHeartbeatNonce, "nonce-validate-001"});
+    h.Script({Failed(401, "session_expired"), Signed(validateSuccess)});
+    AuthForgeClient *client = h.client.get();
+    auto requests = std::make_shared<int>(0);
+    h.server->onRequest = [client, requests]() {
+      if (++*requests == 2) {
+        client->Logout();
+      }
+    };
+    Check(Access::Tick(*h.client), "renew during logout: tick ok");
+    Check(!h.client->IsAuthenticated() && Access::SessionToken(*h.client).empty(),
+          "renew during logout: the late renewal does not bring the session back");
+    Check(h.recorder->Records().empty(), "renew during logout: nothing reported");
+  }
+  {
+    // Default mode: nothing early, one check-in in the window (variables and
+    // session kept on success), silent on a transient failure.
+    Harness h(authforge::OnlineHeartbeat::Off, true);
+    h.UseFakeClock();
+    h.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+    Check(Access::Tick(*h.client) && h.server->Requests() == 0, "default refresh: nothing before the window");
+    h.clock->Advance(1900, 1900);
+    h.Script({Failed(500, "system_error")});
+    Check(Access::Tick(*h.client), "default refresh transient: tick ok");
+    Check(h.server->Paths() == Paths{"/auth/heartbeat"}, "default refresh transient: one check-in");
+    Check(h.recorder->Records().empty() && h.client->IsAuthenticated(),
+          "default refresh transient: not reported, session kept");
+    h.Script({Signed(heartbeatSuccess)});
+    Check(Access::Tick(*h.client), "default refresh: tick ok");
+    Check(Access::SessionToken(*h.client) == "session.heartbeat.token", "default refresh: session refreshed");
+    Check(Access::SecondsLeft(*h.client) > 3600, "default refresh: lifetime from the refreshed session");
+    Check(Access::Tick(*h.client) && h.server->Requests() == 2, "default refresh: not due again");
+  }
+  {
+    // Default mode: a definitive check-in answer ends the session; one
+    // answered session_expired renews instead.
+    Harness h(authforge::OnlineHeartbeat::Off, true);
+    h.UseFakeClock();
+    h.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+    h.clock->Advance(1900, 1900);
+    h.Script({Failed(410, "revoked")});
+    Check(!Access::Tick(*h.client), "default refresh revoked: tick stops");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "revoked", "default refresh revoked: reported");
+    Check(!h.client->IsAuthenticated(), "default refresh revoked: logged out");
+
+    Harness r(authforge::OnlineHeartbeat::Off, true);
+    r.UseFakeClock();
+    r.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+    r.clock->Advance(1900, 1900);
+    Access::SetNonces(*r.client, {kHeartbeatNonce, "nonce-validate-001"});
+    r.Script({Failed(401, "session_expired"), Signed(validateSuccess)});
+    Check(Access::Tick(*r.client), "default refresh session_expired: tick ok");
+    Check(r.server->Paths() == Paths{"/auth/heartbeat", "/auth/renew"}, "default refresh session_expired: renews");
+    Check(Access::SessionToken(*r.client) == renewed && r.recorder->Records().empty(),
+          "default refresh session_expired: renewed silently");
+  }
+  {
+    // Default mode, renewal on by default: a session past its end is not
+    // authenticated before any tick, and the next tick renews it.
+    Harness h(authforge::OnlineHeartbeat::Off, std::nullopt);
+    h.UseFakeClock();
+    h.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+    h.clock->Advance(3700, 0); // asleep: only the wall clock moved
+    Check(!h.client->IsAuthenticated(), "default renew: expired before any tick");
+    Check(h.client->GetSessionKind() == authforge::SessionKind::Online && h.recorder->Records().empty(),
+          "default renew: IsAuthenticated ends nothing and reports nothing");
+    Access::SetNonce(*h.client, "nonce-validate-001");
+    h.Script({Signed(validateSuccess)});
+    Check(Access::Tick(*h.client), "default renew: tick ok");
+    Check(h.server->Paths() == Paths{"/auth/renew"}, "default renew: renewal only, no check-in");
+    Check(h.client->IsAuthenticated() && Access::SessionToken(*h.client) == renewed, "default renew: renewed");
+    Check(h.client->GetLicenseVariablesJson().value_or("") == "{\"region\":\"us-east-1\"}",
+          "default renew: license variables from the renewal");
+  }
+  for (const bool definitive : {false, true}) {
+    // Default mode: a failed renewal of a session that has run out ends it.
+    const std::string label = definitive ? "default renew refused" : "default renew transient";
+    Harness h(authforge::OnlineHeartbeat::Off, true);
+    h.UseFakeClock();
+    h.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+    h.clock->Advance(3700, 3700);
+    h.Script({definitive ? Failed(403, "hwid_mismatch") : Failed(500, "system_error")});
+    Check(!Access::Tick(*h.client), label + ": tick stops");
+    const auto records = h.recorder->Records();
+    const std::string want = definitive ? "hwid_mismatch" : "session_expired";
+    Check(records.size() == 1 && records[0].code == want, label + ": " + want + " reported");
+    Check(h.server->Paths() == Paths{"/auth/renew"}, label + ": one renewal");
+    Check(h.client->GetSessionKind() == authforge::SessionKind::None, label + ": session ended");
+  }
+  {
+    // Renewal off: the clocks decide. Setting the wall clock back does not
+    // stretch the session (the monotonic clock still counts); the tick
+    // reports session_expired without a request.
+    Harness h(authforge::OnlineHeartbeat::Off, false);
+    h.UseFakeClock();
+    h.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+    h.clock->Advance(-86400, 3000);
+    Check(h.client->IsAuthenticated() && Access::SecondsLeft(*h.client) == 600, "clock set back: 600 s left");
+    Check(Access::Tick(*h.client) && h.server->Requests() == 0, "renewal off: no request inside the lifetime");
+    h.clock->Advance(0, 700);
+    Check(!h.client->IsAuthenticated(), "clock set back: monotonic clock ends the session");
+    Check(!Access::Tick(*h.client), "renewal off: expired tick stops");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "session_expired" && h.server->Requests() == 0,
+          "renewal off: session_expired reported, no request");
+  }
+  {
+    // A wall clock moved forward (or a sleep) counts too.
+    Harness h(authforge::OnlineHeartbeat::On, false);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.clock->Advance(3599, 10);
+    Check(h.client->IsAuthenticated(), "wall forward: 1 s left");
+    h.clock->Advance(1, 0);
+    Check(!h.client->IsAuthenticated(), "wall forward: expired at the end of the lifetime");
+  }
+
+  // 17. heartbeatInterval of at least half the session TTL warns once at
+  // construction (ttlSeconds clamped to 3600..604800, 86400 when unset).
+  {
+    struct WarnCase {
+      int interval;
+      int ttlSeconds;
+      std::string warning;
+    };
+    const std::vector<WarnCase> cases = {
+        {43199, 0, ""},
+        {43200, 0, "AuthForge: heartbeatInterval 43200s is at least half the session TTL 86400s; sessions may lapse "
+                   "between background checks\n"},
+        {1799, 3600, ""},
+        {1800, 100, "AuthForge: heartbeatInterval 1800s is at least half the session TTL 3600s; sessions may lapse "
+                    "between background checks\n"},
+        {302400, 999999, "AuthForge: heartbeatInterval 302400s is at least half the session TTL 604800s; sessions may "
+                         "lapse between background checks\n"},
+    };
+    for (const auto &c : cases) {
+      std::ostringstream captured;
+      std::streambuf *previous = std::cerr.rdbuf(captured.rdbuf());
+      {
+        AuthForgeClient client("app-test", "secret-test", kPublicKey, authforge::OnlineHeartbeat::Off, c.interval,
+                               "http://127.0.0.1:9", nullptr, 15, c.ttlSeconds, "hwid-test");
+      }
+      std::cerr.rdbuf(previous);
+      Check(captured.str() == c.warning, "interval warning " + std::to_string(c.interval) + "/" +
+                                             std::to_string(c.ttlSeconds) + " (got \"" + captured.str() + "\")");
+    }
+  }
+
   if (g_failures != 0) {
     std::cerr << g_failures << " check(s) failed\n";
     return 1;

@@ -43,6 +43,15 @@ struct HeartbeatTestAccess {
     std::lock_guard<std::mutex> guard(client.lock_);
     return client.sessionToken_;
   }
+  // Both clocks fixed at `wall` (Unix seconds) and 1000.
+  static void FixClocks(AuthForgeClient &client, long long wall) {
+    client.wallClock_ = [wall]() { return wall; };
+    client.monoClock_ = []() { return 1000LL; };
+  }
+  static long long SecondsLeft(const AuthForgeClient &client) {
+    std::lock_guard<std::mutex> guard(client.lock_);
+    return client.SecondsLeftLocked();
+  }
 };
 
 } // namespace authforge
@@ -403,6 +412,78 @@ void TestResponseBinding(const Signer &signer) {
   }
 }
 
+// The session lifetime comes from the signed times, not from the local clock:
+// expiry (lowered to licenseExpiresAt) minus timestamp.
+void TestSignedLifetime(const Signer &signer) {
+  constexpr long long kIssued = 1796083200; // 2026-12-01T00:00:00Z
+  const std::string iso = "\"2026-12-01T00:00:00.000Z\"";
+  const auto payload = [](const std::string &timestampMember, long long expiresIn, const std::string &extra = "") {
+    return "{\"sessionToken\":\"session.lifetime.token\"" + timestampMember +
+           ",\"expiresIn\":" + std::to_string(expiresIn) + ",\"nonce\":\"" + kNonce + "\"" + extra + "}";
+  };
+  struct Case {
+    std::string label;
+    std::string payloadJson;
+    long long wall;
+    long long wantLeft; // 0: refused with session_expired
+  };
+  const std::vector<Case> cases = {
+      {"ISO timestamp, local clock far ahead", payload(",\"timestamp\":" + iso, kIssued + 3600), 1900000000, 3600},
+      {"numeric timestamp", payload(",\"timestamp\":" + std::to_string(kIssued), kIssued + 3600), kIssued - 500, 3600},
+      {"no timestamp: local clock", payload("", kIssued + 3600), kIssued + 100, 3500},
+      {"unusable timestamp: local clock", payload(",\"timestamp\":\"yesterday\"", kIssued + 3600), kIssued + 100, 3500},
+      {"licenseExpiresAt lowers the end",
+       payload(",\"timestamp\":" + iso, kIssued + 3600, ",\"licenseExpiresAt\":\"2026-12-01T00:30:00.000Z\""), kIssued,
+       1800},
+      {"licenseExpiresAt null", payload(",\"timestamp\":" + iso, kIssued + 3600, ",\"licenseExpiresAt\":null"), kIssued,
+       3600},
+      {"licenseExpiresAt after the session", payload(",\"timestamp\":" + iso, kIssued + 3600,
+                                                     ",\"licenseExpiresAt\":\"2027-01-01T00:00:00.000Z\""),
+       kIssued, 3600},
+      {"no lifetime left", payload(",\"timestamp\":" + iso, kIssued), kIssued, 0},
+      {"expiry before the timestamp", payload(",\"timestamp\":" + iso, kIssued - 60), kIssued, 0},
+      {"license expired before the timestamp",
+       payload(",\"timestamp\":" + iso, kIssued + 3600, ",\"licenseExpiresAt\":\"2026-11-30T00:00:00.000Z\""), kIssued,
+       0},
+  };
+  for (const Case &c : cases) {
+    const std::string label = "lifetime: " + c.label;
+    Session s(signer);
+    Access::FixClocks(*s.client, c.wall);
+    s.Reply(signer.Respond(c.payloadJson));
+    const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(kLicenseKey);
+    const bool loggedIn = s.client->Login(kLicenseKey);
+    if (c.wantLeft > 0) {
+      Check(validated.valid, label + ": ValidateLicense valid (got " + validated.errorCode + ")");
+      Check(loggedIn && s.failures->empty(), label + ": Login succeeds");
+      Check(Access::SecondsLeft(*s.client) == c.wantLeft,
+            label + ": " + std::to_string(c.wantLeft) + " s left (got " + std::to_string(Access::SecondsLeft(*s.client)) + ")");
+    } else {
+      Check(!validated.valid && validated.errorCode == "session_expired",
+            label + ": ValidateLicense session_expired (got " + validated.errorCode + ")");
+      Check(!loggedIn && !s.client->IsAuthenticated(), label + ": Login refused");
+      Check(s.failures->size() == 1 && s.failures->front().code == "session_expired" && s.failures->front().fatal,
+            label + ": login_failed with the definitive session_expired");
+    }
+  }
+
+  // A check-in answer with no lifetime left is session_expired too: with
+  // renewal off it ends the session.
+  {
+    Session s(signer);
+    s.client->SetAutoRenew(false);
+    Access::FixClocks(*s.client, kIssued);
+    s.Reply(signer.Respond(payload(",\"timestamp\":" + iso, kIssued + 3600, Bound(Quoted(kHwid), Quoted(kLicenseKey)))));
+    Check(s.client->Login(kLicenseKey), "lifetime: login before the check-in");
+    s.Reply(signer.Respond(payload(",\"timestamp\":" + iso, kIssued)));
+    Check(!Access::Tick(*s.client), "lifetime: check-in without lifetime stops the checks");
+    Check(s.failures->size() == 1 && s.failures->front().reason == "heartbeat_failed" &&
+              s.failures->front().code == "session_expired",
+          "lifetime: check-in without lifetime reported as session_expired");
+    Check(!s.client->IsAuthenticated(), "lifetime: session ended");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -414,6 +495,7 @@ int main() {
 
   TestVariablesSurviveCheckIns(signer);
   TestResponseBinding(signer);
+  TestSignedLifetime(signer);
 
   if (g_failures != 0) {
     std::cerr << g_failures << " check(s) failed\n";
