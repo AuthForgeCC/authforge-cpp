@@ -4,13 +4,17 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to a commit; the comment names the release. Dependabot updates both.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Verify tag matches CMakeLists version
         run: |
           TAG="${GITHUB_REF#refs/tags/v}"
@@ -29,7 +33,7 @@ jobs:
           TAG="${GITHUB_REF#refs/tags/}"
           git archive --format=tar.gz --prefix=authforge-cpp-${TAG}/ -o authforge-cpp-${TAG}.tar.gz HEAD
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: authforge-cpp-*.tar.gz
           generate_release_notes: true
