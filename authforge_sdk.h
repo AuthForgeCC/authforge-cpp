@@ -252,6 +252,10 @@ public:
   /// least half that TTL writes one warning line to stderr here: a session
   /// could run out between two background checks.
   ///
+  /// apiBaseUrl must be https://; http:// is accepted only for a server on
+  /// this machine (host 127.0.0.1, ::1 or localhost), and any other http://
+  /// URL throws std::invalid_argument.
+  ///
   /// Nothing exits the process unless SetExitOnFailure(true) is called.
   /// Failures go to onFailure when it is set, and GetLastFailure() keeps the
   /// last one either way. Without onFailure a failed Login() returns false
@@ -377,8 +381,11 @@ public:
   ValidateLicenseResult ValidateLicense(const std::string &licenseKey);
   /// Reports this device (and, when blacklistIp is true, the caller's IP
   /// address) to AuthForge, revoking the current session's license when
-  /// revokeLicense is true. Uses the current session token, else licenseKey
-  /// (or the session's key) with the app secret. Returns true on success.
+  /// revokeLicense is true. blacklistIp is false by default, as on the
+  /// server: an IP address is often shared (an office, a school, a carrier's
+  /// NAT), so blocking it can lock out other customers. Uses the current
+  /// session token, else licenseKey (or the session's key) with the app
+  /// secret. Returns true on success.
   /// Throws AuthForgeError when the server refuses or cannot be reached, and
   /// std::invalid_argument before any request: "offline_session" on an
   /// offline session without a key or token, "missing_license_key", or a
@@ -387,7 +394,7 @@ public:
                const std::string &sessionToken = "",
                bool revokeLicense = true,
                bool blacklistHwid = true,
-               bool blacklistIp = true);
+               bool blacklistIp = false);
   void Logout();
   /// True while the client holds a session that is still running: an online
   /// session with lifetime left (see SetAutoRenew), or an offline license

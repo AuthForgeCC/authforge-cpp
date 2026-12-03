@@ -401,7 +401,8 @@ void TestResponseBinding(const Signer &signer) {
     Check(Access::SessionToken(*s.client) == "session.first.token", "binding: first session untouched");
   }
 
-  // Check-in responses carry neither member and keep working after a bound login.
+  // Check-in responses without the members (older servers) keep working
+  // after a bound login.
   {
     Session s(signer);
     s.Reply(signer.Respond(Payload("session.login.token", Bound(Quoted(kHwid), Quoted(kLicenseKey)))));
@@ -409,6 +410,65 @@ void TestResponseBinding(const Signer &signer) {
     s.Reply(signer.Respond(Payload("session.checkin.token")));
     Check(Access::Tick(*s.client), "binding: check-in without the members accepted");
     Check(s.client->IsAuthenticated() && s.failures->empty(), "binding: session kept after check-in");
+  }
+
+  // A check-in response that names them must name the session's device and
+  // license; another one ends the session as a definitive signature_mismatch.
+  {
+    struct CheckInCase {
+      std::string label;
+      std::string members;
+      bool accepted;
+    };
+    const std::vector<CheckInCase> cases = {
+        {"check-in: matching hwid and licenseKey", Bound(Quoted(kHwid), Quoted(kLicenseKey)), true},
+        {"check-in: other hwid", Bound(Quoted("hwid-of-the-buyer"), Quoted(kLicenseKey)), false},
+        {"check-in: other licenseKey", Bound(Quoted(kHwid), Quoted("KEY-OF-THE-BUYER")), false},
+        {"check-in: only hwid, other", ",\"hwid\":\"hwid-of-the-buyer\"", false},
+        {"check-in: only licenseKey, matching", ",\"licenseKey\":" + Quoted(kLicenseKey), true},
+    };
+    for (const CheckInCase &c : cases) {
+      Session s(signer);
+      s.Reply(signer.Respond(Payload("session.login.token", Bound(Quoted(kHwid), Quoted(kLicenseKey)))));
+      Check(s.client->Login(kLicenseKey), c.label + ": login");
+      s.Reply(signer.Respond(Payload("session.checkin.token", c.members)));
+      const bool keepRunning = Access::Tick(*s.client);
+      Check(keepRunning == c.accepted, c.label + ": tick returns " + (c.accepted ? "true" : "false"));
+      Check(s.client->IsAuthenticated() == c.accepted, c.label + ": authenticated " + (c.accepted ? "true" : "false"));
+      if (c.accepted) {
+        Check(s.failures->empty() && Access::SessionToken(*s.client) == "session.checkin.token",
+              c.label + ": applied, nothing reported");
+      } else {
+        Check(s.failures->size() == 1 && s.failures->front().reason == "heartbeat_failed" &&
+                  s.failures->front().code == "signature_mismatch" && s.failures->front().fatal &&
+                  s.failures->front().what == kBindingMessage,
+              c.label + ": heartbeat_failed / signature_mismatch, definitive");
+      }
+    }
+  }
+}
+
+// http:// is accepted only for a server on this machine.
+void TestBaseUrlRule(const Signer &signer) {
+  const auto accepted = [&signer](const std::string &url) {
+    try {
+      AuthForgeClient client("app-local", "secret-local", signer.PublicKey(), authforge::OnlineHeartbeat::Off, 900,
+                             url);
+      return true;
+    } catch (const std::invalid_argument &) {
+      return false;
+    }
+  };
+  for (const std::string url : {"https://auth.authforge.cc", "https://example.com/", "http://127.0.0.1:9",
+                                "http://127.0.0.1", "http://localhost:8080/", "HTTP://LOCALHOST", "http://[::1]:1234",
+                                "http://[::1]/", "http://localhost/api?x=1"}) {
+    Check(accepted(url), "base url: " + url + " accepted");
+  }
+  for (const std::string url :
+       {"http://auth.authforge.cc", "HTTP://auth.authforge.cc/", "http://127.0.0.1.example.com",
+        "http://localhost.example.com:8080", "http://10.0.0.1", "http://[::2]:80", "http://[::1]evil.example.com",
+        "http://127.0.0.1@evil.example.com", "http://user@localhost", "http://evil.example.com#@127.0.0.1"}) {
+    Check(!accepted(url), "base url: " + url + " refused");
   }
 }
 
@@ -519,6 +579,12 @@ void TestSelfBanThrows(const Signer &signer) {
   accepted.body = "{\"status\":\"ok\"}";
   s.Reply(accepted);
   Check(s.client->SelfBan(kLicenseKey), "selfban: success returns true");
+  const std::string selfBanBody = s.LastBody();
+  Check(selfBanBody.find("\"blacklistIp\":false") != std::string::npos &&
+            selfBanBody.find("\"blacklistHwid\":true") != std::string::npos,
+        "selfban: blacklistIp is false by default (body " + selfBanBody + ")");
+  Check(s.client->SelfBan(kLicenseKey, "", true, true, true), "selfban: blacklistIp true on request");
+  Check(s.LastBody().find("\"blacklistIp\":true") != std::string::npos, "selfban: blacklistIp true is sent");
   Check(s.failures->empty() && !s.client->GetLastFailure().has_value(), "selfban: never reported through onFailure");
 
   Session bare(signer);
@@ -544,6 +610,7 @@ int main() {
   TestResponseBinding(signer);
   TestSignedLifetime(signer);
   TestSelfBanThrows(signer);
+  TestBaseUrlRule(signer);
 
   if (g_failures != 0) {
     std::cerr << g_failures << " check(s) failed\n";

@@ -86,6 +86,48 @@ std::string JoinAndCompactWhitespace(const std::string &input) {
   return out;
 }
 
+bool StartsWithNoCase(const std::string &value, const std::string &lowerPrefix) {
+  if (value.size() < lowerPrefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < lowerPrefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(value[i])) != lowerPrefix[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// An http:// URL (any case) to this machine: host 127.0.0.1, [::1] or
+// localhost, with or without a port. User info is refused, so that no URL
+// parser can read another host out of it.
+bool IsLoopbackHttpUrl(const std::string &url) {
+  const std::string scheme = "http://";
+  if (!StartsWithNoCase(url, scheme)) {
+    return false;
+  }
+  const std::size_t authorityEnd = url.find_first_of("/?#", scheme.size());
+  const std::string authority = url.substr(
+      scheme.size(), authorityEnd == std::string::npos ? std::string::npos : authorityEnd - scheme.size());
+  if (authority.find('@') != std::string::npos) {
+    return false;
+  }
+  std::string host;
+  if (!authority.empty() && authority.front() == '[') {
+    const std::size_t close = authority.find(']');
+    if (close == std::string::npos || (close + 1 < authority.size() && authority[close + 1] != ':')) {
+      return false;
+    }
+    host = authority.substr(1, close - 1);
+  } else {
+    host = authority.substr(0, authority.find(':'));
+  }
+  for (char &ch : host) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+
 std::optional<std::string> ExtractTopLevelObject(const std::string &json, const std::string &key) {
   const std::string needle = "\"" + key + "\"";
   const std::size_t keyPos = json.find(needle);
@@ -714,6 +756,11 @@ AuthForgeClient::AuthForgeClient(
   while (!apiBaseUrl_.empty() && apiBaseUrl_.back() == '/') {
     apiBaseUrl_.pop_back();
   }
+  // Over plain HTTP anyone on the path reads the app secret and license key;
+  // it is only for a server on this machine (a test server, a local proxy).
+  if (StartsWithNoCase(apiBaseUrl_, "http://") && !IsLoopbackHttpUrl(apiBaseUrl_)) {
+    throw std::invalid_argument("api_base_url must use https:// (http:// only for 127.0.0.1, ::1 or localhost)");
+  }
   if (sodium_init() < 0) {
     throw std::runtime_error("sodium_init_failed");
   }
@@ -1141,12 +1188,16 @@ void AuthForgeClient::RejectMalformedFailure(const std::string &responseJson) {
 
 void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
   std::string sessionToken;
+  std::optional<std::string> sessionLicenseKey;
   {
     std::lock_guard<std::mutex> guard(lock_);
     if (sessionGeneration_ != generation) {
       return;
     }
     sessionToken = sessionToken_;
+    if (!licenseKey_.empty()) {
+      sessionLicenseKey = licenseKey_;
+    }
   }
   if (sessionToken.empty()) {
     throw AuthForgeError("missing_session_token");
@@ -1163,7 +1214,7 @@ void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
   const std::string response = PostJson("/auth/heartbeat", body, &usedNonce);
   // A malformed failure body must not end the session.
   RejectMalformedFailure(response);
-  ApplySignedResponse(response, usedNonce, std::nullopt, SigningContext::Heartbeat, true, nullptr, generation);
+  ApplySignedResponse(response, usedNonce, sessionLicenseKey, SigningContext::Heartbeat, true, nullptr, generation);
 }
 
 // Starts the session again with the app secret, the license key and this
@@ -1300,11 +1351,11 @@ void AuthForgeClient::ApplySignedResponse(
 
   VerifySignature(rawPayloadB64, signature);
 
-  // The server signs the HWID and license key of the request into a validate
-  // (and renew) payload. Without this comparison a proxy could answer every
-  // machine with the response issued for one purchased license. Older
-  // servers omit both members.
-  if (context != SigningContext::Heartbeat) {
+  // The server signs the HWID and license key of the request (for a
+  // check-in, the session's) into the payload. Without this comparison a
+  // proxy could answer every machine with the response issued for one
+  // purchased license. Older servers omit both members.
+  {
     const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", hwid_);
     const bool sameLicense = !licenseKey.has_value() || SignedMemberMatches(payloadJson, "licenseKey", *licenseKey);
     if (!sameDevice || !sameLicense) {
