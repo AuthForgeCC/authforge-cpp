@@ -572,24 +572,30 @@ int main(int argc, char **argv) {
     Check(records.size() == 1 && records[0].code == "signature_mismatch", "grace period: signature_mismatch");
   }
 
-  // 10b. Without onFailure: a transient failure warns on stderr and keeps
-  // checking in; a definitive one (including TTL promotion) still exits.
-  {
+  // 10b. Without onFailure nothing exits: a transient failure warns on stderr
+  // and keeps checking in; a definitive one (including TTL promotion) ends
+  // the session with one stderr line. SetExitOnFailure(true) restores 2.0.1:
+  // exit(1) for the definitive one, the same warning for the transient one.
+  for (const bool exitOnFailure : {false, true}) {
     struct NoCallbackCase {
       std::string label;
       Response reply;
       long long expiresIn;
       bool fatal;
+      std::string code;
     };
+    const std::string suffix = exitOnFailure ? " (exit opt-in)" : "";
     const std::string warning = "AuthForge: background check failed (system_error); retrying next interval\n";
     const std::vector<NoCallbackCase> cases = {
-        {"no callback transient", Failed(503, "system_error"), Now() + 3600, false},
-        {"no callback revoked", Failed(403, "revoked"), Now() + 3600, true},
-        {"no callback ttl promotion", Failed(503, "system_error"), Now() - 5, true},
+        {"no callback transient", Failed(503, "system_error"), Now() + 3600, false, "system_error"},
+        {"no callback revoked", Failed(403, "revoked"), Now() + 3600, true, "revoked"},
+        {"no callback ttl promotion", Failed(503, "system_error"), Now() - 5, true, "session_expired"},
     };
     for (const auto &c : cases) {
+      const std::string label = c.label + suffix;
       Harness h;
       Access::ClearOnFailure(*h.client);
+      h.client->SetExitOnFailure(exitOnFailure);
       auto exits = std::make_shared<std::vector<int>>();
       Access::SetExit(*h.client, [exits](int code) { exits->push_back(code); });
       h.Script({c.reply});
@@ -598,19 +604,65 @@ int main(int argc, char **argv) {
       std::streambuf *previous = std::cerr.rdbuf(captured.rdbuf());
       const bool keepRunning = Access::Tick(*h.client);
       std::cerr.rdbuf(previous);
-      Check(keepRunning == !c.fatal, c.label + ": tick returns " + (c.fatal ? "false" : "true"));
-      Check(*exits == (c.fatal ? std::vector<int>{1} : std::vector<int>{}), c.label + ": exit(1) only when fatal");
-      Check(captured.str() == (c.fatal ? std::string() : warning), c.label + ": stderr (got \"" + captured.str() + "\")");
-      Check(h.client->IsAuthenticated() == !c.fatal, c.label + ": IsAuthenticated " + (c.fatal ? "false" : "true"));
+      const bool exits1 = c.fatal && exitOnFailure;
+      std::string wantStderr = c.fatal ? "AuthForge: session ended (" + c.code + ")\n" : warning;
+      if (exits1) {
+        wantStderr.clear();
+      }
+      Check(keepRunning == !c.fatal, label + ": tick returns " + (c.fatal ? "false" : "true"));
+      Check(*exits == (exits1 ? std::vector<int>{1} : std::vector<int>{}), label + ": exit(1) only with the opt-in");
+      Check(captured.str() == wantStderr, label + ": stderr (got \"" + captured.str() + "\")");
+      Check(h.client->IsAuthenticated() == !c.fatal, label + ": IsAuthenticated " + (c.fatal ? "false" : "true"));
+      const auto last = h.client->GetLastFailure();
+      Check(last.has_value() && last->reason == "heartbeat_failed" && last->code == c.code,
+            label + ": GetLastFailure() records heartbeat_failed / " + c.code);
     }
 
+    // Login without onFailure: false and nothing on stderr; exit(1) only with
+    // the opt-in. GetLastFailure() says why; a successful Login clears it and
+    // Logout does not.
     Harness h;
     Access::ClearOnFailure(*h.client);
+    h.client->SetExitOnFailure(exitOnFailure);
     auto exits = std::make_shared<std::vector<int>>();
     Access::SetExit(*h.client, [exits](int code) { exits->push_back(code); });
     h.Script({Failed(401, "invalid_key")});
-    Check(!h.client->Login("KEY-0000"), "no callback login: returns false");
-    Check(*exits == std::vector<int>{1}, "no callback login: exit(1)");
+    std::ostringstream captured;
+    std::streambuf *previous = std::cerr.rdbuf(captured.rdbuf());
+    const bool loggedIn = h.client->Login("KEY-0000");
+    std::cerr.rdbuf(previous);
+    Check(!loggedIn, "no callback login" + suffix + ": returns false");
+    Check(*exits == (exitOnFailure ? std::vector<int>{1} : std::vector<int>{}),
+          "no callback login" + suffix + ": exit(1) only with the opt-in");
+    Check(captured.str().empty(), "no callback login" + suffix + ": nothing on stderr");
+    const auto last = h.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "login_failed" && last->code == "invalid_key" &&
+              last->message == "invalid_key",
+          "no callback login" + suffix + ": GetLastFailure() is login_failed / invalid_key");
+    Access::SetNonce(*h.client, "nonce-validate-001");
+    h.Script({Signed(validateSuccess)});
+    Check(h.client->Login("KEY-0000") && !h.client->GetLastFailure().has_value(),
+          "no callback login" + suffix + ": a successful Login clears the last failure");
+    h.Script({Failed(401, "invalid_key")});
+    Check(!h.client->Login("KEY-0000"), "no callback login" + suffix + ": second failure");
+    h.client->Logout();
+    Check(h.client->GetLastFailure().has_value(), "no callback login" + suffix + ": Logout keeps the last failure");
+  }
+  // A throwing onFailure is ignored by default and exits with the opt-in.
+  for (const bool exitOnFailure : {false, true}) {
+    const std::string label = exitOnFailure ? "throwing callback (exit opt-in)" : "throwing callback";
+    Harness h;
+    h.client->SetExitOnFailure(exitOnFailure);
+    auto exits = std::make_shared<std::vector<int>>();
+    Access::SetExit(*h.client, [exits](int code) { exits->push_back(code); });
+    h.recorder->hook = []() { throw std::runtime_error("callback failed"); };
+    h.Script({Failed(401, "invalid_key")});
+    Check(!h.client->Login("KEY-0000"), label + ": Login returns false");
+    h.Script({Failed(500, "system_error")});
+    h.Seed();
+    Check(Access::Tick(*h.client), label + ": transient tick keeps running");
+    Check(*exits == (exitOnFailure ? std::vector<int>{1, 1} : std::vector<int>{}), label + ": exits");
+    Check(h.recorder->Records().size() == 2, label + ": callback ran twice");
   }
 
   // 11. Login and ValidateLicense get clean codes for non-2xx JSON bodies.

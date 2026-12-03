@@ -484,6 +484,53 @@ void TestSignedLifetime(const Signer &signer) {
   }
 }
 
+// SelfBan throws instead of going through onFailure (and never exits).
+void TestSelfBanThrows(const Signer &signer) {
+  Session s(signer);
+  Response refused;
+  refused.transportOk = true;
+  refused.status = 403;
+  refused.body = "{\"status\":\"failed\",\"error\":\"revoked\"}";
+  s.Reply(refused);
+  std::string code;
+  try {
+    s.client->SelfBan(kLicenseKey);
+  } catch (const AuthForgeError &error) {
+    code = error.code();
+  }
+  Check(code == "revoked", "selfban: a refusal throws AuthForgeError(revoked) (got " + code + ")");
+  Check(EndsWith(s.LastUrl(), "/auth/selfban"), "selfban: request sent");
+
+  Response down;
+  down.transportOk = false;
+  down.transportError = "Couldn't connect to server";
+  s.Reply(down);
+  code.clear();
+  try {
+    s.client->SelfBan(kLicenseKey);
+  } catch (const AuthForgeError &error) {
+    code = error.code();
+  }
+  Check(code == "network_error", "selfban: a transport failure throws AuthForgeError(network_error) (got " + code + ")");
+
+  Response accepted;
+  accepted.transportOk = true;
+  accepted.status = 200;
+  accepted.body = "{\"status\":\"ok\"}";
+  s.Reply(accepted);
+  Check(s.client->SelfBan(kLicenseKey), "selfban: success returns true");
+  Check(s.failures->empty() && !s.client->GetLastFailure().has_value(), "selfban: never reported through onFailure");
+
+  Session bare(signer);
+  std::string thrown;
+  try {
+    bare.client->SelfBan();
+  } catch (const std::invalid_argument &error) {
+    thrown = error.what();
+  }
+  Check(thrown == "missing_license_key", "selfban: no key and no session throws invalid_argument (got " + thrown + ")");
+}
+
 } // namespace
 
 int main() {
@@ -496,6 +543,7 @@ int main() {
   TestVariablesSurviveCheckIns(signer);
   TestResponseBinding(signer);
   TestSignedLifetime(signer);
+  TestSelfBanThrows(signer);
 
   if (g_failures != 0) {
     std::cerr << g_failures << " check(s) failed\n";

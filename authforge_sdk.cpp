@@ -470,6 +470,24 @@ bool IsErrorCodeToken(const std::string &code) {
 constexpr std::array<int, 2> kRateLimitRetryDelays = {2, 5};
 constexpr int kNetworkRetryDelay = 2;
 
+// The stop flag of the background check thread this code runs on; null on
+// every other thread.
+thread_local const std::atomic<bool> *tlsHeartbeatStop = nullptr;
+
+// The exit SetExitOnFailure(true) asks for. std::exit runs static
+// destructors, which main() may still be using when the exit comes from the
+// background thread; quick_exit skips them (macOS has no quick_exit).
+void ExitForFailure(int code) {
+  if (tlsHeartbeatStop != nullptr) {
+#if defined(__APPLE__)
+    std::_Exit(code);
+#else
+    std::quick_exit(code);
+#endif
+  }
+  std::exit(code);
+}
+
 } // namespace
 
 bool IsTransientErrorCode(const std::string &code) {
@@ -660,7 +678,7 @@ AuthForgeClient::AuthForgeClient(
       transport_(CurlPost),
       sleep_([](std::chrono::seconds delay) { std::this_thread::sleep_for(delay); }),
       nonce_(GenerateNonceHex32),
-      exit_([](int code) { std::exit(code); }),
+      exit_(ExitForFailure),
       wallClock_([]() { return static_cast<long long>(std::time(nullptr)); }),
       monoClock_([]() {
         return static_cast<long long>(
@@ -722,6 +740,15 @@ void AuthForgeClient::SetAutoRenew(bool enabled) noexcept {
   autoRenew_ = enabled;
 }
 
+void AuthForgeClient::SetExitOnFailure(bool enabled) noexcept {
+  exitOnFailure_ = enabled;
+}
+
+std::optional<AuthForgeFailure> AuthForgeClient::GetLastFailure() const {
+  std::lock_guard<std::mutex> guard(lock_);
+  return lastFailure_;
+}
+
 AuthForgeClient::~AuthForgeClient() {
   // Loop because onFailure (running on the thread being joined) may call
   // Login() and start a replacement thread.
@@ -758,6 +785,10 @@ bool AuthForgeClient::Login(const std::string &licenseKey) {
 
   try {
     ValidateAndStore(licenseKey);
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      lastFailure_.reset();
+    }
     StartHeartbeatOnce();
     return true;
   } catch (const std::exception &exc) {
@@ -814,88 +845,70 @@ bool AuthForgeClient::SelfBan(
     bool revokeLicense,
     bool blacklistHwid,
     bool blacklistIp) {
-  try {
-    std::string resolvedSessionToken;
-    std::string resolvedLicenseKey;
-    std::string hwid;
-    SessionKind kind;
-    {
-      std::lock_guard<std::mutex> guard(lock_);
-      kind = sessionKind_;
-      resolvedSessionToken = Trim(sessionToken.empty() ? sessionToken_ : sessionToken);
-      resolvedLicenseKey = Trim(licenseKey.empty() ? licenseKey_ : licenseKey);
-      hwid = hwid_;
-    }
-
-    // An offline session has no server session to revoke and no license key
-    // the server should hear about: fail locally, no HTTP.
-    if (kind == SessionKind::Offline && Trim(sessionToken).empty() && Trim(licenseKey).empty()) {
-      throw std::runtime_error("offline_session");
-    }
-
-    auto appendFlags = [](std::string body,
-                          bool revoke,
-                          bool includeRevoke,
-                          bool hwidFlag,
-                          bool ipFlag) {
-      if (body.size() < 2 || body.back() != '}') {
-        return body;
-      }
-      body.pop_back();
-      if (includeRevoke) {
-        body += ",\"revokeLicense\":";
-        body += revoke ? "true" : "false";
-      }
-      body += ",\"blacklistHwid\":";
-      body += hwidFlag ? "true" : "false";
-      body += ",\"blacklistIp\":";
-      body += ipFlag ? "true" : "false";
-      body.push_back('}');
-      return body;
-    };
-
-    std::string response;
-    if (!resolvedSessionToken.empty()) {
-      std::string body = BuildJsonBody({
-          {"appId", appId_},
-          {"sessionToken", resolvedSessionToken},
-          {"hwid", hwid},
-      });
-      body = appendFlags(body, revokeLicense, true, blacklistHwid, blacklistIp);
-      response = PostJson("/auth/selfban", body);
-    } else {
-      if (resolvedLicenseKey.empty()) {
-        throw std::runtime_error("missing_license_key");
-      }
-      if (appSecret_.empty()) {
-        throw std::invalid_argument(
-            "app_secret is required for online APIs; omit it only when using LoginFromFile");
-      }
-      std::string body = BuildJsonBody({
-          {"appId", appId_},
-          {"appSecret", appSecret_},
-          {"licenseKey", resolvedLicenseKey},
-          {"hwid", hwid},
-          {"nonce", nonce_()},
-      });
-      // Pre-session self-ban cannot revoke licenses.
-      body = appendFlags(body, false, true, blacklistHwid, blacklistIp);
-      response = PostJson("/auth/selfban", body);
-    }
-
-    JsonValue status;
-    ExtractJsonValue(response, "status", status);
-    if (!IsSuccessStatus(status)) {
-      throw AuthForgeError(ExtractServerError(response));
-    }
-    return true;
-  } catch (const std::exception &exc) {
-    Fail("selfban_failed", &exc);
-    return false;
-  } catch (...) {
-    Fail("selfban_failed", nullptr);
-    return false;
+  std::string resolvedSessionToken;
+  std::string resolvedLicenseKey;
+  SessionKind kind;
+  {
+    std::lock_guard<std::mutex> guard(lock_);
+    kind = sessionKind_;
+    resolvedSessionToken = Trim(sessionToken.empty() ? sessionToken_ : sessionToken);
+    resolvedLicenseKey = Trim(licenseKey.empty() ? licenseKey_ : licenseKey);
   }
+
+  // An offline session has no server session to revoke and no license key
+  // the server should hear about: fail locally, no HTTP.
+  if (kind == SessionKind::Offline && Trim(sessionToken).empty() && Trim(licenseKey).empty()) {
+    throw std::invalid_argument("offline_session");
+  }
+
+  auto appendFlags = [](std::string body, bool revoke, bool hwidFlag, bool ipFlag) {
+    if (body.size() < 2 || body.back() != '}') {
+      return body;
+    }
+    body.pop_back();
+    body += ",\"revokeLicense\":";
+    body += revoke ? "true" : "false";
+    body += ",\"blacklistHwid\":";
+    body += hwidFlag ? "true" : "false";
+    body += ",\"blacklistIp\":";
+    body += ipFlag ? "true" : "false";
+    body.push_back('}');
+    return body;
+  };
+
+  std::string response;
+  if (!resolvedSessionToken.empty()) {
+    std::string body = BuildJsonBody({
+        {"appId", appId_},
+        {"sessionToken", resolvedSessionToken},
+        {"hwid", hwid_},
+    });
+    response = PostJson("/auth/selfban", appendFlags(body, revokeLicense, blacklistHwid, blacklistIp));
+  } else {
+    if (resolvedLicenseKey.empty()) {
+      throw std::invalid_argument("missing_license_key");
+    }
+    if (appSecret_.empty()) {
+      throw std::invalid_argument(
+          "app_secret is required for online APIs; omit it only when using LoginFromFile");
+    }
+    std::string body = BuildJsonBody({
+        {"appId", appId_},
+        {"appSecret", appSecret_},
+        {"licenseKey", resolvedLicenseKey},
+        {"hwid", hwid_},
+        {"nonce", nonce_()},
+    });
+    // Pre-session self-ban cannot revoke licenses.
+    response = PostJson("/auth/selfban", appendFlags(body, false, blacklistHwid, blacklistIp));
+  }
+
+  JsonValue status;
+  ExtractJsonValue(response, "status", status);
+  if (!IsSuccessStatus(status)) {
+    throw AuthForgeError(ExtractServerError(response));
+  }
+  return true;
 }
 
 void AuthForgeClient::StartHeartbeatOnce() {
@@ -928,6 +941,8 @@ void AuthForgeClient::StartHeartbeatOnce() {
 }
 
 void AuthForgeClient::HeartbeatLoop(std::shared_ptr<HeartbeatControl> control) noexcept {
+  // `control` outlives this thread's use of the flag.
+  tlsHeartbeatStop = &control->stop;
   while (true) {
     {
       std::unique_lock<std::mutex> guard(lock_);
@@ -1071,9 +1086,18 @@ bool AuthForgeClient::ReportTickFailure(std::uint64_t generation, const AuthForg
       return true;
     }
   }
-  if (!fatal && !onFailure_) {
-    std::cerr << "AuthForge: background check failed (" << failure.code() << "); retrying next interval\n";
-    return true;
+  if (!onFailure_) {
+    RecordFailure("heartbeat_failed", &failure);
+    if (!fatal) {
+      std::cerr << "AuthForge: background check failed (" << failure.code() << "); retrying next interval\n";
+      return true;
+    }
+    if (exitOnFailure_) {
+      exit_(1);
+      return false;
+    }
+    std::cerr << "AuthForge: session ended (" << failure.code() << ")\n";
+    return false;
   }
   Fail("heartbeat_failed", &failure);
   return !fatal;
@@ -1510,17 +1534,50 @@ std::string AuthForgeClient::ExtractServerError(const std::string &responseJson)
   return "unknown_error";
 }
 
-void AuthForgeClient::Fail(const std::string &reason, const std::exception *exc) const noexcept {
-  if (onFailure_) {
-    try {
+void AuthForgeClient::RecordFailure(const std::string &reason, const std::exception *exc) noexcept {
+  try {
+    AuthForgeFailure failure;
+    failure.reason = reason;
+    failure.code = "unknown_error";
+    if (exc != nullptr) {
+      failure.message = exc->what();
+      if (const auto *error = dynamic_cast<const AuthForgeError *>(exc)) {
+        failure.code = error->code();
+      } else {
+        // Plain exceptions carry the code first ("read_error: ...").
+        const std::string token = ToLower(Trim(failure.message.substr(0, failure.message.find(':'))));
+        if (IsErrorCodeToken(token)) {
+          failure.code = token;
+        }
+      }
+    }
+    std::lock_guard<std::mutex> guard(lock_);
+    lastFailure_ = std::move(failure);
+  } catch (...) {
+  }
+}
+
+void AuthForgeClient::Fail(const std::string &reason, const std::exception *exc, bool mayExit) noexcept {
+  RecordFailure(reason, exc);
+  // Read before the callback: it may destroy this client.
+  const bool exitNow = mayExit && exitOnFailure_.load();
+  std::function<void(int)> exitHook;
+  try {
+    if (exitNow) {
+      exitHook = exit_;
+    }
+    if (onFailure_) {
       // Invoke a copy: the callback may destroy this client.
       const auto callback = onFailure_;
       callback(reason, exc);
       return;
-    } catch (...) {
     }
+  } catch (...) {
+    // A throwing callback is ignored unless the app asked to exit.
   }
-  exit_(1);
+  if (exitHook) {
+    exitHook(1);
+  }
 }
 
 void AuthForgeClient::Logout() {

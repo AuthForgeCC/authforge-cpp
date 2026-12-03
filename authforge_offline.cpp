@@ -755,23 +755,13 @@ bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
   try {
     text = ReadLicenseFileInput(pathOrText);
   } catch (const std::exception &exc) {
-    if (onFailure_) {
-      try {
-        onFailure_("offline_login_failed", &exc);
-      } catch (...) {
-      }
-    }
+    Fail("offline_login_failed", &exc, false);
     return false;
   }
   const VerifyLicenseFileResult result = authforge::VerifyLicenseFile(text, appId_, publicKeys_, hwid_, 0);
   if (!result.ok) {
-    if (onFailure_) {
-      const std::runtime_error exc(result.error);
-      try {
-        onFailure_("offline_login_failed", &exc);
-      } catch (...) {
-      }
-    }
+    const std::runtime_error exc(result.error);
+    Fail("offline_login_failed", &exc, false);
     return false;
   }
   ApplyOfflineLicense(result.license);
@@ -806,6 +796,7 @@ void AuthForgeClient::ApplyOfflineLicense(const OfflineLicense &license) {
   licenseVariablesJson_ = license.licenseVariablesJson;
   offlineLicense_ = license;
   authenticated_ = true;
+  lastFailure_.reset();
 }
 
 // ---------------------------------------------------------------------------

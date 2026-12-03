@@ -53,6 +53,20 @@ private:
   std::string code_;
 };
 
+/// A failure the client reported with a reason (see
+/// AuthForgeClient::GetLastFailure).
+struct AuthForgeFailure {
+  /// login_failed, heartbeat_failed or offline_login_failed: the reason
+  /// onFailure receives.
+  std::string reason;
+  /// The error code: the server's (invalid_key, revoked, hwid_mismatch, ...)
+  /// or the SDK's own (network_error, session_expired, signature_mismatch,
+  /// bad_signature, ...).
+  std::string code;
+  /// what() of the error (for server codes, the code itself).
+  std::string message;
+};
+
 struct ValidateLicenseResult {
   bool valid = false;
   std::string errorCode;
@@ -238,9 +252,13 @@ public:
   /// least half that TTL writes one warning line to stderr here: a session
   /// could run out between two background checks.
   ///
-  /// Without onFailure, a transient background check failure writes a
-  /// one-line warning to stderr and check-ins continue; any other failure
-  /// calls std::exit(1).
+  /// Nothing exits the process unless SetExitOnFailure(true) is called.
+  /// Failures go to onFailure when it is set, and GetLastFailure() keeps the
+  /// last one either way. Without onFailure a failed Login() returns false
+  /// silently, a transient background check failure writes a one-line
+  /// warning to stderr and check-ins continue, and a definitive one ends the
+  /// session (IsAuthenticated() turns false, check-ins stop) and writes
+  /// `AuthForge: session ended (<code>)` to stderr.
   AuthForgeClient(
       std::string appId,
       std::string appSecret,
@@ -333,9 +351,38 @@ public:
   /// (a monotonic clock keeps counting) and time asleep counts.
   void SetAutoRenew(bool enabled) noexcept;
 
+  /// Off by default. On restores the 2.0.1 behaviour exactly: the process
+  /// exits with status 1 when Login() fails without onFailure, when a
+  /// definitive background failure has no onFailure, and when onFailure
+  /// throws. From the background thread the exit is std::quick_exit(1)
+  /// (std::_Exit(1) on macOS, which has no quick_exit): static destructors
+  /// do not run there while main() is still running, and buffered output is
+  /// not flushed. Off, a throwing onFailure is ignored. LoginFromFile never
+  /// exits.
+  void SetExitOnFailure(bool enabled) noexcept;
+
+  /// The last failure reported with a reason (login_failed, heartbeat_failed,
+  /// offline_login_failed), recorded before onFailure runs, with or without a
+  /// callback. Lets an app without onFailure learn why Login() returned
+  /// false. A successful Login() or LoginFromFile() clears it; Logout() does
+  /// not. Failures that are not reported (a default-mode check-in or renewal
+  /// that fails transiently) are not recorded.
+  std::optional<AuthForgeFailure> GetLastFailure() const;
+
+  /// Returns false when the license is refused or the server cannot be
+  /// reached; GetLastFailure() (or onFailure) says why. Throws
+  /// std::invalid_argument for an empty key or a missing app secret.
   bool Login(const std::string &licenseKey);
   /// Same cryptographic validation as Login without persisting session state or starting heartbeats.
   ValidateLicenseResult ValidateLicense(const std::string &licenseKey);
+  /// Reports this device (and, when blacklistIp is true, the caller's IP
+  /// address) to AuthForge, revoking the current session's license when
+  /// revokeLicense is true. Uses the current session token, else licenseKey
+  /// (or the session's key) with the app secret. Returns true on success.
+  /// Throws AuthForgeError when the server refuses or cannot be reached, and
+  /// std::invalid_argument before any request: "offline_session" on an
+  /// offline session without a key or token, "missing_license_key", or a
+  /// missing app secret. Never calls onFailure and never exits.
   bool SelfBan(const std::string &licenseKey = "",
                const std::string &sessionToken = "",
                bool revokeLicense = true,
@@ -376,8 +423,8 @@ public:
   /// clock. Online Login is untouched.
   ///
   /// Failures are reported through onFailure("offline_login_failed", &exc)
-  /// (exc.what() is the error code) and return false; unlike Login this never
-  /// calls std::exit.
+  /// (exc.what() is the error code) and GetLastFailure(), and return false;
+  /// this never exits, even with SetExitOnFailure(true).
   bool LoginFromFile(const std::string &pathOrText);
 
   /// Verify a `.authforge` file (filesystem path or armored text) with this
@@ -509,7 +556,11 @@ private:
   std::string PostJson(const std::string &path, const std::string &bodyJson, std::string *usedNonce = nullptr) const;
   static HttpResponse CurlPost(const std::string &url, const std::string &body, long timeoutSeconds);
   std::string ExtractServerError(const std::string &responseJson) const;
-  void Fail(const std::string &reason, const std::exception *exc = nullptr) const noexcept;
+  /// Records the failure for GetLastFailure().
+  void RecordFailure(const std::string &reason, const std::exception *exc) noexcept;
+  /// Records the failure and hands it to onFailure. With SetExitOnFailure
+  /// and `mayExit`, exits when there is no callback or it throws.
+  void Fail(const std::string &reason, const std::exception *exc, bool mayExit = true) noexcept;
 
   // HWID v2: sha256("authforge-hwid-v2|" + appId + "|" + machineId) where
   // machineId is the normalized OS machine id (macOS IOPlatformUUID, Linux
@@ -576,6 +627,7 @@ private:
   // heartbeat refreshes.
   int ttlSeconds_;
   std::atomic<bool> autoRenew_{true};
+  std::atomic<bool> exitOnFailure_{false};
 
   std::function<HttpResponse(const std::string &url, const std::string &body, long timeoutSeconds)> transport_;
   std::function<void(std::chrono::seconds)> sleep_;
@@ -610,6 +662,7 @@ private:
   SessionKind sessionKind_ = SessionKind::None;
   std::string hwid_;
   std::optional<OfflineLicense> offlineLicense_;
+  std::optional<AuthForgeFailure> lastFailure_;
   std::unordered_set<std::string> knownServerErrors_ = {
       "invalid_app",
       "invalid_key",

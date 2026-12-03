@@ -217,9 +217,14 @@ int main(int argc, char **argv) {
   {
     TestClient t(lifetime, "", "", "");
     Check(t.client->LoginFromFile(lifetime.file), "LoginFromFile before SelfBan");
-    Check(!t.client->SelfBan(), "SelfBan returns false on an offline session");
-    Check(t.failures.size() == 1 && t.failures[0].first == "selfban_failed" && t.failures[0].second == "offline_session",
-          "SelfBan reports onFailure(selfban_failed, offline_session)");
+    std::string thrown;
+    try {
+      t.client->SelfBan();
+    } catch (const std::invalid_argument &ex) {
+      thrown = ex.what();
+    }
+    Check(thrown == "offline_session", "SelfBan throws std::invalid_argument(offline_session) on an offline session");
+    Check(t.failures.empty() && !t.client->GetLastFailure().has_value(), "SelfBan does not go through onFailure");
     Check(t.client->IsAuthenticated(), "offline session survives the local SelfBan failure");
   }
 
@@ -258,6 +263,13 @@ int main(int argc, char **argv) {
     Check(!t.client->IsAuthenticated(), std::string(r.label) + ": not authenticated");
     Check(t.failures.size() == 1 && t.failures[0].first == "offline_login_failed" && t.failures[0].second == r.code,
           std::string(r.label) + ": onFailure(offline_login_failed, " + r.code + ")");
+    const auto last = t.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "offline_login_failed" && last->code == r.code && last->message == r.code,
+          std::string(r.label) + ": GetLastFailure() records it");
+    if (r.appId.empty() && r.publicKey.empty() && r.hwid.empty()) {
+      Check(t.client->LoginFromFile(lifetime.file) && !t.client->GetLastFailure().has_value(),
+            std::string(r.label) + ": a successful LoginFromFile clears it");
+    }
   }
 
   // 6. Reads from disk; VerifyLicenseFile is side-effect free; unreadable path never exits.
@@ -276,6 +288,10 @@ int main(int argc, char **argv) {
     std::remove(path.c_str());
     Check(!t.client->LoginFromFile(path + ".missing"), "missing file returns false");
     Check(t.failures.size() == 1 && t.failures[0].first == "offline_login_failed", "missing file reports offline_login_failed");
+    const auto last = t.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "offline_login_failed" && !last->code.empty() &&
+              last->code != "unknown_error",
+          "missing file: GetLastFailure() has a code (got " + (last.has_value() ? last->code : std::string("none")) + ")");
   }
 
   {
