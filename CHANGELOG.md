@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+Read the behaviour changes before upgrading: an app written for 2.0.1 that relied on the SDK to exit the process keeps running after a revocation unless it handles the failure or calls `SetExitOnFailure(true)`.
+
+### Behaviour changes
+
+- **No failure exits the process unless asked.** 2.0.1 called `std::exit(1)` when `Login()` failed without `onFailure`, when a definitive background failure (a revocation, a session that ran out, ...) had no `onFailure`, and when `onFailure` threw. Now a failed `Login()` returns `false` and `GetLastFailure()` says why, a definitive background failure ends the session (`IsAuthenticated()` turns `false`, check-ins stop) and writes `AuthForge: session ended (<code>)` to stderr, and a throwing `onFailure` is ignored. `SetExitOnFailure(true)` restores 2.0.1; from the background thread the exit is then `std::quick_exit(1)` (`std::_Exit(1)` on macOS), so static destructors do not run while `main()` still uses them. `LoginFromFile()` never exits.
+- **Sessions are renewed by default.** In 2.0.1 a running app's session ended with `session_expired` at the end of its TTL (24h by default), and a check-in answered `session_expired` (after a sleep longer than the TTL, or once the app's session secret was rotated) ended it too. Now the default mode sends one check-in once at most a fifth of the session is left, and a session that ran out, or that a check-in answered `session_expired`, is renewed with `POST /auth/renew`. A renewal costs 1 credit, like a login, and never takes a seat (a device whose seat was reset loses its session with `hwid_mismatch`); the refresh check-in is billed as a check-in (a tenth of a credit). A renewal replaces the session token, the expiry and both variable maps. `SetAutoRenew(false)` restores 2.0.1.
+- **Expiry is measured on two local clocks.** A session's lifetime (its signed expiry, lowered to a signed `licenseExpiresAt`, minus its signed timestamp) is counted from receipt on a monotonic clock and the wall clock, whichever has advanced more: setting the clock back no longer extends a session, and time asleep counts. `IsAuthenticated()` turns `false` as soon as the lifetime is over instead of at the next background check, and an answer with no lifetime left is refused with `session_expired`. A `heartbeatInterval` of at least half the TTL writes a warning to stderr at construction.
+- **`SelfBan()` throws instead of reporting through `onFailure`.** It returns `true` when the server accepts the ban, throws `authforge::AuthForgeError` when the server refuses or cannot be reached, and throws `std::invalid_argument` before any request for an offline session (`offline_session`), a missing license key or a missing app secret. 2.0.1 returned `false` and called `onFailure("selfban_failed", ...)`, or exited without a callback.
+- **`SelfBan()` no longer blocks the caller's IP address unless asked.** `blacklistIp` defaults to `false` (it was `true`), the server's default too: an IP address is often shared by an office, a school or a carrier's NAT. Pass `true` to block it. A default argument is compiled into the caller, so an app picks this up when it is rebuilt.
+- **An `http://` base URL is refused** unless its host is `127.0.0.1`, `::1` or `localhost`: the constructor throws `std::invalid_argument`, since the app secret and license key would cross the network in clear text. libcurl is limited to HTTPS (and HTTP for those hosts).
+- **A check-in answer signed for another device or license ends the session.** The signed `hwid` and `licenseKey` of a check-in or renewal answer, when present, must be the session's (`signature_mismatch`, definitive); 2.0.1 checked validate answers only.
+- **A request is sent again only when no HTTP answer arrived, and every attempt carries a fresh nonce.** 2.0.1 sent a request again, with the same nonce, after any network failure, even a transfer that broke off after the server had answered; a login sent again that way is refused with `replay_detected` when the first attempt reached the server. Rate-limit retries are unchanged (2 s, then 5 s).
+- **The destructor no longer waits for a background request.** A check-in or renewal in flight is aborted and its retry delay cut short; 2.0.1 could block for the request timeout and the retry delay.
+
+### New
+
+- `SetAutoRenew(bool)` (default `true`), `SetExitOnFailure(bool)` (default `false`), `GetLastFailure()` returning `std::optional<authforge::AuthForgeFailure>` (`reason`, `code`, `message`; recorded with or without `onFailure`, cleared by a successful `Login()`, `LoginFromFile()` or `ActivateOffline()`), and `GetHwidSource()` (`"machine-id"`, `"legacy"` or `"override"`).
+- When no OS machine id can be read, the constructor writes `AuthForge: could not read the OS machine id (<reason>); using the legacy fingerprint as the HWID` to stderr.
+
+### Fixes
+
+- The legacy fingerprint's commands run without a shell: `WMIC.exe` from the Windows system directory (no console window), `lsblk` from `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`, and `/usr/sbin/system_profiler`, each with a 10 s deadline (`unavailable` after it). Their output is parsed as 2.0.1 parsed it, so the fallback HWID stays the same unless a command took longer than 10 s or `lsblk` is installed elsewhere. On macOS a slow `ioreg` is tried once more with a 5 s timeout before the fallback, so a Mac whose `ioreg` answered between 2 and 5 seconds now gets its machine-id HWID.
+- libcurl requests set `CURLOPT_NOSIGNAL`, open the connection within the smaller of `requestTimeout` and 10 s, and refuse an answer over 1 MiB (`network_error`, `url_error: the answer is larger than 1 MiB`; not sent again).
+- `__cpuid` is compiled only for x86 and x64, which 2.0.1 required; on other CPUs (Windows on Arm64) the legacy fingerprint's CPU part is `unknown`.
+- CMake takes libsodium from its CMake package (vcpkg's `unofficial-sodium`), else pkg-config, else a search for the header and the library, and the installed `AuthForgeConfig.cmake` finds it again the same way (`find_dependency`) instead of naming the library file of the machine that built the SDK.
+- **ABI change.** New private members of `AuthForgeClient`; rebuild everything that includes `authforge_sdk.h`.
+
+### Tests and CI
+
+- `session_scenario_vectors.json` (the cross-SDK session scenarios, generated in the Node SDK and copied unmodified) runs as ctest `session_scenarios`: a fake server on `127.0.0.1`, the real libcurl transport, sessions signed with the scenario key, and the client's test clocks.
+- `heartbeat` covers renewal, the refresh check-in, the clocks, the session-ended line, a fresh nonce per attempt and a transfer cut mid-answer that is not sent again. `signed_response` covers the check-in binding, the session lifetime, `SelfBan()` and its `blacklistIp` field, and the `http://` rule. `request_header` covers the 1 MiB cap and a destructor that does not wait for a hanging or dropped background request. `hwid_vectors` covers `GetHwidSource()` and runs the new command runner and 2.0.1's shell-based one on the same output (`tests/legacy_command_helper.cpp`). `offline_license_vectors` covers `SelfBan()` after `LoginFromFile()` and `GetLastFailure()`.
+- CI also builds and tests on Windows on Arm64 (`windows-11-arm`, vcpkg triplet `arm64-windows`), and the release workflow builds the SDK and runs ctest before it publishes a tag.
+
 ## 2.0.1
 
 Drop-in replacement for 2.0.0: no API or ABI change (the header only gains the `AUTHFORGE_SDK_VERSION` macro) and the HWID is unchanged.

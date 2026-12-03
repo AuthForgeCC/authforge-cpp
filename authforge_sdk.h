@@ -89,13 +89,16 @@ struct ValidateLicenseResult {
 ///
 /// Off (the default): after the client activates online via /auth/validate it
 /// keeps running on the Ed25519-signed session for the duration of the grace
-/// period (the session TTL: default 24h, server clamps 1h to 7d) without
-/// contacting AuthForge. The background loop re-verifies the signed session
-/// locally and fails once the grace period ends.
+/// period (the session TTL: default 24h, server clamps 1h to 7d). The
+/// background loop re-verifies the signed session locally; with session
+/// renewal (SetAutoRenew, on by default) it refreshes the session with one
+/// check-in near its end and renews it once it has run out, and without it
+/// the session ends when the grace period ends.
 ///
 /// On: the client additionally performs online check-ins, periodic calls to
-/// POST /auth/heartbeat every heartbeatInterval seconds, for fast revocation
-/// and concurrent-use detection.
+/// POST /auth/heartbeat every heartbeatInterval seconds. A check-in picks up a
+/// revocation, an expiry or a device reset; it does not detect two copies
+/// running on one device ID.
 ///
 /// Deliberately an enum class rather than bool: a bool fourth parameter would
 /// let legacy calls such as AuthForgeClient(a, b, key, "LOCAL") silently bind
@@ -342,8 +345,8 @@ public:
   /// session TTL). In the default mode it sends one check-in
   /// (POST /auth/heartbeat, billed as a check-in: every 10th per license
   /// costs a credit) once at most max(lifetime / 5, 2 * heartbeatInterval)
-  /// is left; a failed one is not reported and the next interval tries
-  /// again. A session that has run out, or a check-in answered
+  /// is left; one that fails transiently is not reported and the next
+  /// interval tries again. A session that has run out, or a check-in answered
   /// session_expired (in either mode), is renewed with POST /auth/renew
   /// (1 credit, like a login; it never takes a new seat). A renewal replaces
   /// the session and both variable maps. A definitive answer ends the
@@ -370,8 +373,8 @@ public:
   /// The last failure reported with a reason (login_failed, heartbeat_failed,
   /// offline_login_failed), recorded before onFailure runs, with or without a
   /// callback. Lets an app without onFailure learn why Login() returned
-  /// false. A successful Login() or LoginFromFile() clears it; Logout() does
-  /// not. Failures that are not reported (a default-mode check-in or renewal
+  /// false. A successful Login(), LoginFromFile() or ActivateOffline() clears
+  /// it; Logout() does not. Failures that are not reported (a default-mode check-in or renewal
   /// that fails transiently) are not recorded.
   std::optional<AuthForgeFailure> GetLastFailure() const;
 
