@@ -19,7 +19,7 @@
 /// SDK version. Must equal the CMake project version (the configure step and
 /// the tests check it). Sent to the AuthForge API on every request as
 /// `X-AuthForge-SDK: authforge-cpp/<version>`.
-#define AUTHFORGE_SDK_VERSION "2.0.1"
+#define AUTHFORGE_SDK_VERSION "3.0.0"
 
 namespace authforge {
 

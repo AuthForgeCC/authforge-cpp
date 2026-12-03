@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AuthForgeCPPSDK VERSION 2.0.1 LANGUAGES CXX)
+project(AuthForgeCPPSDK VERSION 3.0.0 LANGUAGES CXX)
 
 # authforge_sdk.h states the version as well, because the SDK is also used by
 # copying the sources into a project. Refuse to configure when the two differ.

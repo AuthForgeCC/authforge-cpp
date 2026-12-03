@@ -951,7 +951,7 @@ constexpr int kMaxRequestLicenseKey = 64;
 constexpr const char *kActivationRequestTyp = "authforge-activation-request";
 constexpr const char *kBeginActivationRequest = "-----BEGIN AUTHFORGE ACTIVATION REQUEST-----";
 constexpr const char *kEndActivationRequest = "-----END AUTHFORGE ACTIVATION REQUEST-----";
-constexpr const char *kActivationRequestSdkTag = "cpp/2.0.1";
+constexpr const char *kActivationRequestSdkTag = "cpp/3.0.0";
 
 constexpr bool SameText(const char *a, const char *b) {
   while (*a != '\0' && *a == *b) {
