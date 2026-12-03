@@ -324,8 +324,10 @@ public:
       int ttlSeconds = 0,
       std::string hwidOverride = "");
 
-  /// Stops background check-ins and waits for the heartbeat thread. Safe to
-  /// call from inside onFailure (the thread is detached instead of joined).
+  /// Stops background check-ins and waits for the heartbeat thread. A
+  /// background request in flight is aborted and its retry delay cut short,
+  /// so this does not wait for the network. Safe to call from inside
+  /// onFailure (the thread is detached instead of joined).
   ~AuthForgeClient();
 
   AuthForgeClient(const AuthForgeClient &) = delete;

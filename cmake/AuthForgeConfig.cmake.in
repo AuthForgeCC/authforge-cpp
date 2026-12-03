@@ -5,6 +5,22 @@ find_dependency(OpenSSL REQUIRED)
 find_dependency(CURL REQUIRED)
 find_dependency(Threads REQUIRED)
 
+# libsodium, found the way the SDK was built: its CMake package, pkg-config,
+# or the library file the build found.
+set(_authforge_sodium_from "@AUTHFORGE_SODIUM_FROM@")
+if(_authforge_sodium_from STREQUAL "config")
+  find_dependency(unofficial-sodium CONFIG)
+elseif(_authforge_sodium_from STREQUAL "pkg-config")
+  find_dependency(PkgConfig)
+  if(NOT TARGET PkgConfig::SODIUM)
+    pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+  endif()
+elseif(NOT TARGET authforge_sodium)
+  add_library(authforge_sodium INTERFACE IMPORTED)
+  set_target_properties(authforge_sodium PROPERTIES INTERFACE_LINK_LIBRARIES "@SODIUM_LIBRARY@")
+endif()
+unset(_authforge_sodium_from)
+
 include("${CMAKE_CURRENT_LIST_DIR}/AuthForgeTargets.cmake")
 
 check_required_components(AuthForge)

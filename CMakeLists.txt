@@ -24,17 +24,41 @@ find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
 
-find_path(SODIUM_INCLUDE_DIR sodium.h REQUIRED)
-find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
+# libsodium through its CMake package (vcpkg installs unofficial-sodium), else
+# pkg-config, else a search for the header and the library. The installed
+# AuthForgeConfig.cmake finds it again the same way.
+find_package(unofficial-sodium CONFIG QUIET)
+if(TARGET unofficial-sodium::sodium)
+  set(AUTHFORGE_SODIUM unofficial-sodium::sodium)
+  set(AUTHFORGE_SODIUM_FROM config)
+else()
+  find_package(PkgConfig QUIET)
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(SODIUM QUIET IMPORTED_TARGET libsodium)
+  endif()
+  if(TARGET PkgConfig::SODIUM)
+    set(AUTHFORGE_SODIUM PkgConfig::SODIUM)
+    set(AUTHFORGE_SODIUM_FROM pkg-config)
+  else()
+    find_path(SODIUM_INCLUDE_DIR sodium.h REQUIRED)
+    find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
+    add_library(authforge_sodium INTERFACE IMPORTED)
+    set_target_properties(authforge_sodium PROPERTIES
+      INTERFACE_INCLUDE_DIRECTORIES "${SODIUM_INCLUDE_DIR}"
+      INTERFACE_LINK_LIBRARIES "${SODIUM_LIBRARY}")
+    set(AUTHFORGE_SODIUM authforge_sodium)
+    set(AUTHFORGE_SODIUM_FROM path)
+  endif()
+endif()
+message(STATUS "AuthForge: libsodium from ${AUTHFORGE_SODIUM_FROM} (${AUTHFORGE_SODIUM})")
 
 add_library(authforge_sdk authforge_sdk.cpp authforge_offline.cpp)
 target_include_directories(authforge_sdk PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
   $<INSTALL_INTERFACE:include>
 )
-target_include_directories(authforge_sdk PRIVATE ${SODIUM_INCLUDE_DIR})
 target_link_libraries(authforge_sdk PUBLIC OpenSSL::Crypto CURL::libcurl Threads::Threads)
-target_link_libraries(authforge_sdk PRIVATE ${SODIUM_LIBRARY})
+target_link_libraries(authforge_sdk PRIVATE ${AUTHFORGE_SODIUM})
 
 if(WIN32)
   target_link_libraries(authforge_sdk PRIVATE iphlpapi ws2_32 advapi32)
@@ -75,82 +99,63 @@ endif()
 
 if(AUTHFORGE_BUILD_TESTS)
   enable_testing()
-  # The test includes authforge_offline.cpp directly (to reach the private
-  # JSON reader for the fixture), so it compiles against authforge_sdk.cpp
-  # instead of linking the library to avoid duplicate definitions.
-  add_executable(offline_vectors_test tests/offline_vectors_test.cpp authforge_sdk.cpp)
-  target_include_directories(offline_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
-  target_link_libraries(offline_vectors_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
-  if(WIN32)
-    target_link_libraries(offline_vectors_test PRIVATE iphlpapi ws2_32 advapi32)
-  endif()
+
+  # Each test compiles the SDK sources it needs instead of linking the
+  # library: several include authforge_offline.cpp directly (to reach the
+  # private JSON reader for their fixture) and would define it twice.
+  function(authforge_add_test_executable name)
+    add_executable(${name} ${ARGN})
+    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(${name} PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${AUTHFORGE_SODIUM})
+    if(WIN32)
+      target_link_libraries(${name} PRIVATE iphlpapi ws2_32 advapi32)
+    endif()
+  endfunction()
+
+  # Offline license files against the shared vectors.
+  authforge_add_test_executable(offline_vectors_test tests/offline_vectors_test.cpp authforge_sdk.cpp)
   add_test(
     NAME offline_license_vectors
     COMMAND offline_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/offline_license_vectors.json"
   )
 
-  # Same layout as offline_vectors_test: includes authforge_offline.cpp for
-  # the JSON reader and compiles against authforge_sdk.cpp.
-  add_executable(heartbeat_test tests/heartbeat_test.cpp authforge_sdk.cpp)
-  target_include_directories(heartbeat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
-  target_link_libraries(heartbeat_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
-  if(WIN32)
-    target_link_libraries(heartbeat_test PRIVATE iphlpapi ws2_32 advapi32)
-  endif()
+  # Background checks, renewal and the clocks with a fake transport.
+  authforge_add_test_executable(heartbeat_test tests/heartbeat_test.cpp authforge_sdk.cpp)
   add_test(
     NAME heartbeat
     COMMAND heartbeat_test "${CMAKE_CURRENT_SOURCE_DIR}/test_vectors.json"
   )
 
-  # Same layout again: self-serve offline activation (ActivateOffline) against
-  # the shared vectors with a fake transport.
-  add_executable(self_serve_activation_test tests/self_serve_activation_test.cpp authforge_sdk.cpp)
-  target_include_directories(self_serve_activation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
-  target_link_libraries(self_serve_activation_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
-  if(WIN32)
-    target_link_libraries(self_serve_activation_test PRIVATE iphlpapi ws2_32 advapi32)
-  endif()
+  # Self-serve offline activation (ActivateOffline) against the shared vectors
+  # with a fake transport.
+  authforge_add_test_executable(self_serve_activation_test tests/self_serve_activation_test.cpp authforge_sdk.cpp)
   add_test(
     NAME self_serve_activation
     COMMAND self_serve_activation_test "${CMAKE_CURRENT_SOURCE_DIR}/self_serve_activation_vectors.json"
   )
 
-  # Same layout again: HWID v2 conformance against the shared hwid_vectors.json
-  # plus a macOS-only live check against the real ioreg output, and the legacy
+  # HWID v2 conformance against the shared hwid_vectors.json plus a
+  # macOS-only live check against the real ioreg output, and the legacy
   # command runner compared with 2.0.1's shell-based one through a helper that
   # writes given bytes.
   add_executable(legacy_command_helper tests/legacy_command_helper.cpp)
-  add_executable(hwid_vectors_test tests/hwid_vectors_test.cpp authforge_sdk.cpp)
-  target_include_directories(hwid_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
-  target_link_libraries(hwid_vectors_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
-  if(WIN32)
-    target_link_libraries(hwid_vectors_test PRIVATE iphlpapi ws2_32 advapi32)
-  endif()
+  authforge_add_test_executable(hwid_vectors_test tests/hwid_vectors_test.cpp authforge_sdk.cpp)
   add_test(
     NAME hwid_vectors
     COMMAND hwid_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/hwid_vectors.json" $<TARGET_FILE:legacy_command_helper>
   )
 
-  # The two tests below need no vector file and no private JSON reader, so
-  # they compile both SDK sources instead of including authforge_offline.cpp.
+  # The tests below need no private JSON reader, so they compile both SDK
+  # sources instead of including authforge_offline.cpp.
 
-  # Variables across check-ins and the HWID / license key binding of validate
+  # Variables across check-ins and the HWID / license key binding of signed
   # responses, with payloads signed by a throwaway key and a fake transport.
-  add_executable(signed_response_test tests/signed_response_test.cpp authforge_sdk.cpp authforge_offline.cpp)
-  target_include_directories(signed_response_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
-  target_link_libraries(signed_response_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
-  if(WIN32)
-    target_link_libraries(signed_response_test PRIVATE iphlpapi ws2_32 advapi32)
-  endif()
+  authforge_add_test_executable(signed_response_test tests/signed_response_test.cpp authforge_sdk.cpp authforge_offline.cpp)
   add_test(NAME signed_response COMMAND signed_response_test)
 
-  # X-AuthForge-SDK header on every endpoint, observed through the real
-  # libcurl transport by an HTTP server on 127.0.0.1.
-  add_executable(request_header_test tests/request_header_test.cpp authforge_sdk.cpp authforge_offline.cpp)
-  target_include_directories(request_header_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SODIUM_INCLUDE_DIR})
-  target_link_libraries(request_header_test PRIVATE OpenSSL::Crypto CURL::libcurl Threads::Threads ${SODIUM_LIBRARY})
-  if(WIN32)
-    target_link_libraries(request_header_test PRIVATE iphlpapi ws2_32 advapi32)
-  endif()
+  # The real libcurl transport against an HTTP server on 127.0.0.1: the
+  # X-AuthForge-SDK header on every endpoint, the response size cap, and a
+  # destructor that does not wait for a background request.
+  authforge_add_test_executable(request_header_test tests/request_header_test.cpp authforge_sdk.cpp authforge_offline.cpp)
   add_test(NAME request_header COMMAND request_header_test)
 endif()

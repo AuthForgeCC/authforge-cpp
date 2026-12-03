@@ -487,14 +487,50 @@ long long SignedSessionLifetime(const std::string &payloadJson, long long end, l
 // Tells the API which SDK and version made the request.
 constexpr const char *kSdkIdentificationHeader = "X-AuthForge-SDK: authforge-cpp/" AUTHFORGE_SDK_VERSION;
 
+// No AuthForge answer comes near this; a larger one is not read.
+constexpr std::size_t kMaxResponseBytes = 1024 * 1024;
+
+struct CurlBody {
+  std::string data;
+  bool tooLarge = false;
+};
+
 size_t CurlWriteCallback(char *ptr, size_t size, size_t nmemb, void *userdata) {
   if (userdata == nullptr) {
     return 0;
   }
   const size_t bytes = size * nmemb;
-  auto *out = static_cast<std::string *>(userdata);
-  out->append(ptr, bytes);
+  auto *out = static_cast<CurlBody *>(userdata);
+  if (bytes > kMaxResponseBytes - out->data.size()) {
+    out->tooLarge = true;
+    return 0; // ends the transfer with CURLE_WRITE_ERROR
+  }
+  out->data.append(ptr, bytes);
   return bytes;
+}
+
+// The stop flag of the background check whose own requests run on this
+// thread: setting it (Logout(), a new Login(), the destructor) ends their
+// retry delay and aborts their transfer, so nothing waits for them. Null on
+// every other thread, and inside onFailure: a Login() there runs to the end.
+thread_local const std::atomic<bool> *tlsAbortWhen = nullptr;
+
+class AbortScope {
+public:
+  explicit AbortScope(const std::atomic<bool> *flag) noexcept : previous_(tlsAbortWhen) { tlsAbortWhen = flag; }
+  ~AbortScope() { tlsAbortWhen = previous_; }
+  AbortScope(const AbortScope &) = delete;
+  AbortScope &operator=(const AbortScope &) = delete;
+
+private:
+  const std::atomic<bool> *previous_;
+};
+
+bool Stopping() noexcept { return tlsAbortWhen != nullptr && tlsAbortWhen->load(); }
+
+int CurlAbortWhenStopped(void *clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  const auto *stop = static_cast<const std::atomic<bool> *>(clientp);
+  return stop != nullptr && stop->load() ? 1 : 0;
 }
 
 bool EnsureCurlInit() {
@@ -721,7 +757,17 @@ AuthForgeClient::AuthForgeClient(
       requestTimeout_(requestTimeout),
       ttlSeconds_(ttlSeconds > 0 ? ttlSeconds : 0),
       transport_(CurlPost),
-      sleep_([](std::chrono::seconds delay) { std::this_thread::sleep_for(delay); }),
+      sleep_([this](std::chrono::seconds delay) {
+        // A background check's retry delay ends as soon as the check is
+        // stopped; any other caller sleeps the whole delay.
+        const std::atomic<bool> *stop = tlsAbortWhen;
+        if (stop == nullptr) {
+          std::this_thread::sleep_for(delay);
+          return;
+        }
+        std::unique_lock<std::mutex> guard(lock_);
+        heartbeatCv_.wait_for(guard, delay, [stop]() { return stop->load(); });
+      }),
       nonce_(GenerateNonceHex32),
       exit_(ExitForFailure),
       wallClock_([]() { return static_cast<long long>(std::time(nullptr)); }),
@@ -1017,7 +1063,12 @@ void AuthForgeClient::HeartbeatLoop(std::shared_ptr<HeartbeatControl> control) n
         return;
       }
     }
-    const bool keepRunning = HeartbeatTick();
+    bool keepRunning = true;
+    {
+      // The tick's own requests stop when the control does.
+      const AbortScope scope(&control->stop);
+      keepRunning = HeartbeatTick();
+    }
     // onFailure may have destroyed the client: check the control before
     // touching any member again.
     if (control->stop || !keepRunning) {
@@ -1498,7 +1549,7 @@ std::string AuthForgeClient::PostJson(const std::string &path, const std::string
     if (!response.transportOk) {
       // Sent once more only when no HTTP response arrived (refused, reset,
       // closed before an answer, timeout); any answer is final.
-      if (!networkRetried && !response.responseStarted) {
+      if (!networkRetried && !response.responseStarted && !Stopping()) {
         networkRetried = true;
         sleep_(std::chrono::seconds(kNetworkRetryDelay));
         freshNonce();
@@ -1524,7 +1575,7 @@ std::string AuthForgeClient::PostJson(const std::string &path, const std::string
     const bool hasErrorCode = errorValue.exists && errorValue.isString && !Trim(errorValue.value).empty();
     const bool isRateLimited =
         ExtractServerError(trimmed) == "rate_limited" || (response.status == 429 && !hasErrorCode);
-    if (isRateLimited && rateAttempt < kRateLimitRetryDelays.size()) {
+    if (isRateLimited && rateAttempt < kRateLimitRetryDelays.size() && !Stopping()) {
       sleep_(std::chrono::seconds(kRateLimitRetryDelays[rateAttempt]));
       freshNonce();
       ++rateAttempt;
@@ -1540,6 +1591,10 @@ std::string AuthForgeClient::PostJson(const std::string &path, const std::string
 
 AuthForgeClient::HttpResponse AuthForgeClient::CurlPost(const std::string &url, const std::string &body, long timeoutSeconds) {
   HttpResponse response;
+  if (Stopping()) {
+    response.transportError = "stopped";
+    return response;
+  }
   if (!EnsureCurlInit()) {
     response.transportError = "curl_global_init_failed";
     return response;
@@ -1550,7 +1605,7 @@ AuthForgeClient::HttpResponse AuthForgeClient::CurlPost(const std::string &url, 
     return response;
   }
 
-  std::string responseBody;
+  CurlBody responseBody;
   struct curl_slist *headers = nullptr;
   for (const char *line : {"Content-Type: application/json", kSdkIdentificationHeader}) {
     // curl_slist_append returns null on failure and leaves the list as it was.
@@ -1570,8 +1625,26 @@ AuthForgeClient::HttpResponse AuthForgeClient::CurlPost(const std::string &url, 
   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSeconds);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, timeoutSeconds > 0 ? (std::min)(timeoutSeconds, 10L) : 10L);
+  // No signals: timeouts must not raise SIGALRM in a threaded process.
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  // HTTPS only; plain HTTP to a server on this machine (the constructor
+  // refuses any other http:// base URL). Redirects are not followed.
+  const bool loopbackHttp = IsLoopbackHttpUrl(url);
+#if LIBCURL_VERSION_NUM >= 0x075500
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, loopbackHttp ? "http,https" : "https");
+#else
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+                   loopbackHttp ? static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS) : static_cast<long>(CURLPROTO_HTTPS));
+#endif
+  curl_easy_setopt(curl, CURLOPT_MAXFILESIZE, static_cast<long>(kMaxResponseBytes));
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
+  if (tlsAbortWhen != nullptr) {
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, CurlAbortWhenStopped);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool> *>(tlsAbortWhen));
+  }
 
   const CURLcode rc = curl_easy_perform(curl);
   long code = 0;
@@ -1584,12 +1657,14 @@ AuthForgeClient::HttpResponse AuthForgeClient::CurlPost(const std::string &url, 
     response.timedOut = rc == CURLE_OPERATION_TIMEDOUT;
     // A status code means the server had started to answer.
     response.responseStarted = code > 0;
-    response.transportError = curl_easy_strerror(rc);
+    response.transportError = responseBody.tooLarge || rc == CURLE_FILESIZE_EXCEEDED
+                                  ? "the answer is larger than 1 MiB"
+                                  : curl_easy_strerror(rc);
     return response;
   }
   response.transportOk = true;
   response.status = code;
-  response.body = std::move(responseBody);
+  response.body = std::move(responseBody.data);
   return response;
 }
 
@@ -1649,8 +1724,10 @@ void AuthForgeClient::Fail(const std::string &reason, const std::exception *exc,
       exitHook = exit_;
     }
     if (onFailure_) {
-      // Invoke a copy: the callback may destroy this client.
+      // Invoke a copy: the callback may destroy this client. Requests it
+      // makes (a Login() after Logout()) are not the background check's.
       const auto callback = onFailure_;
+      const AbortScope appCode(nullptr);
       callback(reason, exc);
       return;
     }
@@ -2296,12 +2373,17 @@ std::string AuthForgeClient::SafeMacAddress() const {
 std::string AuthForgeClient::SafeCpuInfo() const {
   try {
 #ifdef _WIN32
+    char vendor[13] = {};
+#if defined(_M_IX86) || defined(_M_X64)
     int cpuInfo[4] = {0, 0, 0, 0};
     __cpuid(cpuInfo, 0);
-    char vendor[13] = {};
     std::memcpy(vendor + 0, &cpuInfo[1], 4);
     std::memcpy(vendor + 4, &cpuInfo[3], 4);
     std::memcpy(vendor + 8, &cpuInfo[2], 4);
+#else
+    // __cpuid exists only on x86 and x64 (Windows on ARM64 has no vendor id).
+    std::memcpy(vendor, "unknown", 7);
+#endif
 
     SYSTEM_INFO sysInfo;
     GetSystemInfo(&sysInfo);

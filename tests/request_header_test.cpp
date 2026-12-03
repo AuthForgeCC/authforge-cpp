@@ -22,6 +22,9 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <functional>
+#include <memory>
 #include <csignal>
 #include <cstdlib>
 #include <ctime>
@@ -46,6 +49,10 @@ struct HeartbeatTestAccess {
     client.sessionExpiresIn_ = expiresIn;
   }
   static bool Tick(AuthForgeClient &client) { return client.HeartbeatTick(); }
+  // Below the constructor's 10 s minimum, so a test does not wait for the
+  // first background check. Set before the thread starts.
+  static void SetInterval(AuthForgeClient &client, int seconds) { client.heartbeatInterval_ = seconds; }
+  static void StartHeartbeat(AuthForgeClient &client) { client.StartHeartbeatOnce(); }
 };
 
 } // namespace authforge
@@ -144,9 +151,14 @@ std::size_t ContentLength(const std::string &head) {
 }
 
 // Answers every request on 127.0.0.1:<ephemeral port> with HTTP 200 and the
-// configured JSON body, and keeps the raw text of each request.
+// configured JSON body, and keeps the raw text of each request. Other modes:
+// Hang reads the request and never answers (until the client hangs up), Drop
+// reads it and closes without answering, Big answers with a JSON body padded
+// to the given size, with or without Content-Length.
 class LoopbackServer {
 public:
+  enum class Mode { Answer, Hang, Drop, Big };
+
   LoopbackServer() {
 #ifdef _WIN32
     WSADATA data;
@@ -198,7 +210,15 @@ public:
 
   void Reply(const std::string &body) {
     std::lock_guard<std::mutex> guard(mutex_);
+    mode_ = Mode::Answer;
     body_ = body;
+  }
+
+  void SetMode(Mode mode, std::size_t bigSize = 0, bool bigWithLength = true) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    mode_ = mode;
+    bigSize_ = bigSize;
+    bigWithLength_ = bigWithLength;
   }
 
   std::vector<std::string> Requests() {
@@ -242,13 +262,40 @@ private:
     }
 
     std::string body;
+    Mode mode = Mode::Answer;
+    std::size_t bigSize = 0;
+    bool withLength = true;
     {
       std::lock_guard<std::mutex> guard(mutex_);
       requests_.push_back(request);
       body = body_;
+      mode = mode_;
+      bigSize = bigSize_;
+      withLength = bigWithLength_;
     }
-    const std::string response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    if (mode == Mode::Drop) {
+      return; // closed without an answer
+    }
+    if (mode == Mode::Hang) {
+      std::array<char, 256> sink{};
+      while (!stop_) {
+        if (WaitReadable(connection.Get(), 100) &&
+            recv(connection.Get(), sink.data(), static_cast<int>(sink.size()), 0) <= 0) {
+          return; // the client hung up
+        }
+      }
+      return;
+    }
+    if (mode == Mode::Big) {
+      const std::string prefix = "{\"status\":\"failed\",\"error\":\"invalid_key\",\"pad\":\"";
+      const std::size_t padding = bigSize > prefix.size() + 2 ? bigSize - prefix.size() - 2 : 0;
+      body = prefix + std::string(padding, 'x') + "\"}";
+    }
+    std::string response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+    if (mode != Mode::Big || withLength) {
+      response += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    response += "Connection: close\r\n\r\n" + body;
     std::size_t sent = 0;
     while (sent < response.size()) {
       const auto written =
@@ -269,8 +316,99 @@ private:
   std::thread thread_;
   std::mutex mutex_;
   std::string body_ = "{\"status\":\"failed\",\"error\":\"invalid_key\"}";
+  Mode mode_ = Mode::Answer;
+  std::size_t bigSize_ = 0;
+  bool bigWithLength_ = true;
   std::vector<std::string> requests_;
 };
+
+bool WaitUntil(const std::function<bool()> &condition, std::chrono::milliseconds limit) {
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (condition()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return condition();
+}
+
+long long MillisecondsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+// The destructor must not wait for a background check in flight: a
+// transfer the server never answers (requestTimeout 10 s, then a retry) and
+// the 2 s delay before the retry of one it dropped.
+void TestDestructorDoesNotWait() {
+  for (const auto mode : {LoopbackServer::Mode::Hang, LoopbackServer::Mode::Drop}) {
+    const std::string label = mode == LoopbackServer::Mode::Hang ? "destructor during a hung check-in"
+                                                                 : "destructor during the retry delay";
+    LoopbackServer server;
+    if (!server.Ready()) {
+      Check(false, label + ": could not listen on 127.0.0.1");
+      continue;
+    }
+    server.SetMode(mode);
+    auto client = std::make_unique<AuthForgeClient>("app-header", "secret-header",
+                                                    "0wRcYWn44wk9tHOisXgso1wbtUqpFdy0IeMk4HXDiNc=",
+                                                    authforge::OnlineHeartbeat::On, 10, server.BaseUrl(), nullptr, 10,
+                                                    0, "hwid-header");
+    Access::SeedSession(*client, "session.stop.token", static_cast<long long>(std::time(nullptr)) + 3600);
+    Access::SetInterval(*client, 1);
+    Access::StartHeartbeat(*client);
+    Check(WaitUntil([&server]() { return !server.Requests().empty(); }, std::chrono::seconds(5)),
+          label + ": the background check reached the server");
+    // Into the transfer (Hang) or the retry delay (Drop).
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const auto start = std::chrono::steady_clock::now();
+    client.reset();
+    const long long took = MillisecondsSince(start);
+    Check(took < (mode == LoopbackServer::Mode::Hang ? 3000 : 1000),
+          label + ": returns at once (took " + std::to_string(took) + " ms)");
+  }
+}
+
+// An answer larger than 1 MiB is not read: the request fails as a transport
+// error and is not sent again (the server did answer).
+void TestResponseCap() {
+  struct Case {
+    std::string label;
+    std::size_t size;
+    bool withLength;
+    std::string expect;
+  };
+  const std::vector<Case> cases = {
+      {"answer just under 1 MiB", 1024 * 1024 - 64, true, "login_failed:invalid_key"},
+      {"answer over 1 MiB with Content-Length", 2 * 1024 * 1024, true, "login_failed:network_error"},
+      {"answer over 1 MiB without Content-Length", 2 * 1024 * 1024, false, "login_failed:network_error"},
+  };
+  for (const Case &c : cases) {
+    LoopbackServer server;
+    if (!server.Ready()) {
+      Check(false, c.label + ": could not listen on 127.0.0.1");
+      continue;
+    }
+    server.SetMode(LoopbackServer::Mode::Big, c.size, c.withLength);
+    std::vector<std::string> failures;
+    std::string message;
+    AuthForgeClient client("app-header", "secret-header", "0wRcYWn44wk9tHOisXgso1wbtUqpFdy0IeMk4HXDiNc=",
+                           authforge::OnlineHeartbeat::Off, 900, server.BaseUrl(),
+                           [&failures, &message](const std::string &reason, const std::exception *exc) {
+                             const auto *error = dynamic_cast<const AuthForgeError *>(exc);
+                             failures.push_back(reason + ":" + (error != nullptr ? error->code() : std::string("?")));
+                             message = exc != nullptr ? exc->what() : "";
+                           },
+                           10, 0, "hwid-header");
+    Check(!client.Login("KEY-HEADER-0001"), c.label + ": login fails");
+    Check(failures.size() == 1 && failures.back() == c.expect,
+          c.label + ": " + c.expect + " (got " + (failures.empty() ? std::string("nothing") : failures.back()) + ")");
+    Check(server.Requests().size() == 1, c.label + ": sent once (got " + std::to_string(server.Requests().size()) + ")");
+    if (c.expect == "login_failed:network_error") {
+      Check(message.find("larger than 1 MiB") != std::string::npos, c.label + ": says why (got " + message + ")");
+    }
+  }
+}
 
 std::vector<std::string> HeadLines(const std::string &request) {
   std::vector<std::string> lines;
@@ -411,6 +549,9 @@ int main() {
     }
     Check(code == "offline_activation_disabled", "offline activate: server answer received (got " + code + ")");
   });
+
+  TestResponseCap();
+  TestDestructorDoesNotWait();
 
   if (g_failures != 0) {
     std::cerr << g_failures << " check(s) failed\n";
