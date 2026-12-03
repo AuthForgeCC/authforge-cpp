@@ -43,9 +43,25 @@ struct HeartbeatTestAccess {
   static void SetNonce(AuthForgeClient &client, const std::string &nonce) {
     client.nonce_ = [nonce]() { return nonce; };
   }
+  // Hands out `nonces` in order, then repeats the last one.
+  static void SetNonces(AuthForgeClient &client, std::vector<std::string> nonces) {
+    auto queue = std::make_shared<std::vector<std::string>>(std::move(nonces));
+    auto next = std::make_shared<std::size_t>(0);
+    client.nonce_ = [queue, next]() {
+      const std::string nonce = (*queue)[(std::min)(*next, queue->size() - 1)];
+      ++*next;
+      return nonce;
+    };
+  }
+  static void SetClocks(AuthForgeClient &client, std::function<long long()> wall, std::function<long long()> mono) {
+    client.wallClock_ = std::move(wall);
+    client.monoClock_ = std::move(mono);
+  }
   static void SetInterval(AuthForgeClient &client, int seconds) { client.heartbeatInterval_ = seconds; }
   static void ClearOnFailure(AuthForgeClient &client) { client.onFailure_ = nullptr; }
   static void SetExit(AuthForgeClient &client, std::function<void(int)> exit) { client.exit_ = std::move(exit); }
+  // A session as Login leaves it, issued now by the client's clocks and
+  // lasting until `expiresIn`.
   static void SeedSession(AuthForgeClient &client,
                           const std::string &sessionToken,
                           long long expiresIn,
@@ -55,10 +71,17 @@ struct HeartbeatTestAccess {
     ++client.sessionGeneration_;
     client.authenticated_ = true;
     client.sessionKind_ = SessionKind::Online;
+    client.licenseKey_ = "KEY-SEED";
     client.sessionToken_ = sessionToken;
     client.sessionExpiresIn_ = expiresIn;
+    const long long wall = client.wallClock_();
+    client.sessionClock_ = AuthForgeClient::SessionClock{expiresIn - wall, wall, client.monoClock_()};
     client.rawPayloadB64_ = rawPayloadB64;
     client.signature_ = signature;
+  }
+  static long long SecondsLeft(const AuthForgeClient &client) {
+    std::lock_guard<std::mutex> guard(client.lock_);
+    return client.SecondsLeftLocked();
   }
   static bool Tick(AuthForgeClient &client) { return client.HeartbeatTick(); }
   static void Start(AuthForgeClient &client) { client.StartHeartbeatOnce(); }
@@ -150,11 +173,34 @@ struct FakeServer {
   std::mutex mutex;
   std::vector<Response> script;
   std::vector<std::string> urls;
+  std::vector<std::string> bodies;
   std::function<void()> onRequest;
 
   int Requests() {
     std::lock_guard<std::mutex> guard(mutex);
     return static_cast<int>(urls.size());
+  }
+
+  // The request paths, in order ("/auth/heartbeat", ...).
+  std::vector<std::string> Paths() {
+    std::lock_guard<std::mutex> guard(mutex);
+    std::vector<std::string> paths;
+    for (const std::string &url : urls) {
+      const std::size_t start = url.find("/auth/");
+      paths.push_back(start == std::string::npos ? url : url.substr(start));
+    }
+    return paths;
+  }
+};
+
+// Wall (Unix seconds) and monotonic clocks the test moves by hand.
+struct FakeClock {
+  std::atomic<long long> wall{1900000000};
+  std::atomic<long long> mono{1000};
+
+  void Advance(long long wallSeconds, long long monoSeconds) {
+    wall += wallSeconds;
+    mono += monoSeconds;
   }
 };
 
@@ -186,15 +232,26 @@ long long Now() { return static_cast<long long>(std::time(nullptr)); }
 struct Harness {
   std::shared_ptr<FakeServer> server = std::make_shared<FakeServer>();
   std::shared_ptr<Recorder> recorder = std::make_shared<Recorder>();
+  std::shared_ptr<FakeClock> clock = std::make_shared<FakeClock>();
   std::unique_ptr<AuthForgeClient> client;
 
-  explicit Harness(authforge::OnlineHeartbeat mode = authforge::OnlineHeartbeat::On) {
-    client.reset(Create(mode, server, recorder));
+  // Renewal is off unless asked for: most sections pin the check-in contract
+  // that holds without it. std::nullopt keeps the SDK default.
+  explicit Harness(authforge::OnlineHeartbeat mode = authforge::OnlineHeartbeat::On,
+                   std::optional<bool> autoRenew = false) {
+    client.reset(Create(mode, server, recorder, autoRenew));
+  }
+
+  // The client reads `clock` from now on; seed after this.
+  void UseFakeClock() {
+    auto shared = clock;
+    Access::SetClocks(*client, [shared]() { return shared->wall.load(); }, [shared]() { return shared->mono.load(); });
   }
 
   static AuthForgeClient *Create(authforge::OnlineHeartbeat mode,
                                  const std::shared_ptr<FakeServer> &server,
-                                 const std::shared_ptr<Recorder> &recorder) {
+                                 const std::shared_ptr<Recorder> &recorder,
+                                 std::optional<bool> autoRenew = false) {
     auto *created = new AuthForgeClient(
         "app-test",
         "secret-test",
@@ -226,12 +283,16 @@ struct Harness {
         15,
         0,
         "hwid-test");
-    Access::SetTransport(*created, [server](const std::string &url, const std::string &, long) {
+    if (autoRenew.has_value()) {
+      created->SetAutoRenew(*autoRenew);
+    }
+    Access::SetTransport(*created, [server](const std::string &url, const std::string &body, long) {
       std::function<void()> onRequest;
       Response response;
       {
         std::lock_guard<std::mutex> guard(server->mutex);
         server->urls.push_back(url);
+        server->bodies.push_back(body);
         const std::size_t index = (std::min)(server->urls.size(), server->script.size()) - 1;
         response = server->script.at(index);
         onRequest = server->onRequest;
@@ -256,6 +317,16 @@ struct Harness {
 
   void Seed(long long expiresIn = 0) {
     Access::SeedSession(*client, "session.seed.token", expiresIn == 0 ? Now() + 3600 : expiresIn);
+  }
+
+  // A session issued now by the fake clock, lasting `lifetime` seconds.
+  void SeedFor(long long lifetime, const std::string &rawPayloadB64 = "", const std::string &signature = "") {
+    Access::SeedSession(*client, "session.seed.token", clock->wall.load() + lifetime, rawPayloadB64, signature);
+  }
+
+  std::vector<std::string> Bodies() {
+    std::lock_guard<std::mutex> guard(server->mutex);
+    return server->bodies;
   }
 
   std::vector<int> Sleeps() {

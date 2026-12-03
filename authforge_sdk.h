@@ -234,7 +234,9 @@ public:
   /// ttlSeconds requests the grace period duration in seconds for
   /// /auth/validate (how long the app keeps running on the signed session
   /// without contacting AuthForge). 0 means the server default (24h today);
-  /// the server clamps requested values to 1h..7d.
+  /// the server clamps requested values to 1h..7d. A heartbeatInterval of at
+  /// least half that TTL writes one warning line to stderr here: a session
+  /// could run out between two background checks.
   ///
   /// Without onFailure, a transient background check failure writes a
   /// one-line warning to stderr and check-ins continue; any other failure
@@ -310,6 +312,27 @@ public:
   /// Returns the configured trust list. Useful for tests and observability.
   const std::vector<std::string> &GetPublicKeys() const noexcept { return publicKeys_; }
 
+  /// Session renewal, on by default. Call before Login().
+  ///
+  /// On: the background check keeps a session going past its lifetime (the
+  /// session TTL). In the default mode it sends one check-in
+  /// (POST /auth/heartbeat, billed as a check-in: every 10th per license
+  /// costs a credit) once at most max(lifetime / 5, 2 * heartbeatInterval)
+  /// is left; a failed one is not reported and the next interval tries
+  /// again. A session that has run out, or a check-in answered
+  /// session_expired (in either mode), is renewed with POST /auth/renew
+  /// (1 credit, like a login; it never takes a new seat). A renewal replaces
+  /// the session and both variable maps. A definitive answer ends the
+  /// session as before.
+  ///
+  /// Off: no request is made for this; the session ends with session_expired
+  /// at the end of its lifetime, as in 2.0.1.
+  ///
+  /// Either way the lifetime is measured on this machine from the signed
+  /// timestamp and expiry: setting the clock back does not extend a session
+  /// (a monotonic clock keeps counting) and time asleep counts.
+  void SetAutoRenew(bool enabled) noexcept;
+
   bool Login(const std::string &licenseKey);
   /// Same cryptographic validation as Login without persisting session state or starting heartbeats.
   ValidateLicenseResult ValidateLicense(const std::string &licenseKey);
@@ -319,6 +342,10 @@ public:
                bool blacklistHwid = true,
                bool blacklistIp = true);
   void Logout();
+  /// True while the client holds a session that is still running: an online
+  /// session with lifetime left (see SetAutoRenew), or an offline license
+  /// file whose expiresAt, if it has one, is still ahead. A pure query: it
+  /// never ends the session or calls onFailure.
   bool IsAuthenticated() const;
   /// SessionKind::Online after Login, SessionKind::Offline after
   /// LoginFromFile, SessionKind::None when logged out.
@@ -421,7 +448,19 @@ private:
     std::string value;
   };
 
-  enum class SigningContext { Validate, Heartbeat };
+  /// Validate and Renew responses start a session (the request's HWID and
+  /// license key are signed into them, variables are replaced); Heartbeat
+  /// responses continue one.
+  enum class SigningContext { Validate, Heartbeat, Renew };
+
+  /// How long the current online session lasts, measured on this machine:
+  /// `lifetime` seconds from the signed timestamp to the signed expiry, and
+  /// both clocks when the response arrived.
+  struct SessionClock {
+    long long lifetime = 0;
+    long long wallAtReceipt = 0;
+    long long monoAtReceipt = 0;
+  };
 
   void StartHeartbeatOnce();
   void HeartbeatLoop(std::shared_ptr<HeartbeatControl> control) noexcept;
@@ -429,10 +468,31 @@ private:
   /// definitive failure). onFailure runs with no lock held and no member is
   /// touched after it returns, so the callback may destroy the client.
   bool HeartbeatTick();
-  void ServerHeartbeat();
-  /// Grace period check: re-verifies the stored signed session locally (no
-  /// network) and fails with session_expired once the grace period ends.
-  void GracePeriodCheck();
+  /// One POST /auth/heartbeat for the session of `generation`; nothing is
+  /// sent when the session changed since.
+  void ServerHeartbeat(std::uint64_t generation);
+  /// One POST /auth/renew for the session of `generation`; the answer is
+  /// checked as a login answer and replaces the session.
+  void Renew(std::uint64_t generation);
+  /// Renews from the tick and reports the outcome; `reportTransient` is true
+  /// for online check-ins, which report a transient renewal failure.
+  bool RenewInTick(std::uint64_t generation, bool reportTransient);
+  /// Ends the session for a definitive failure and reports it; returns what
+  /// HeartbeatTick returns.
+  bool ReportTickFailure(std::uint64_t generation, const AuthForgeError &failure);
+  /// Re-verifies the stored signed session locally (no network).
+  void VerifyStoredSession(const std::string &rawPayloadB64, const std::string &signature) const;
+  /// Seconds left in the session of `generation`; std::nullopt when the
+  /// session changed since.
+  std::optional<long long> SessionSecondsLeft(std::uint64_t generation) const;
+  /// Seconds left in the current online session. Caller holds lock_.
+  long long SecondsLeftLocked() const;
+  /// Runs `step`; any exception becomes an AuthForgeError (std::nullopt on success).
+  static std::optional<AuthForgeError> CaptureFailure(const std::function<void()> &step);
+  /// Only a well-formed failure ({"status":"failed","error":"<code>"}) is an
+  /// AuthForge verdict; any other non-success body is unexpected_response.
+  static void RejectMalformedFailure(const std::string &responseJson);
+  std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const;
   void ValidateAndStore(const std::string &licenseKey);
   void ApplySignedResponse(
       const std::string &responseJson,
@@ -445,7 +505,6 @@ private:
   /// Clears the session and stops check-ins. With expectedGeneration, does
   /// nothing (and returns false) when the session changed since it was read.
   bool EndSession(std::optional<std::uint64_t> expectedGeneration);
-  bool LocalSessionExpired() const;
 
   std::string PostJson(const std::string &path, const std::string &bodyJson, std::string *usedNonce = nullptr) const;
   static HttpResponse CurlPost(const std::string &url, const std::string &body, long timeoutSeconds);
@@ -516,11 +575,15 @@ private:
   // (24h today). Server clamps to [3600, 604800]; preserved across
   // heartbeat refreshes.
   int ttlSeconds_;
+  std::atomic<bool> autoRenew_{true};
 
   std::function<HttpResponse(const std::string &url, const std::string &body, long timeoutSeconds)> transport_;
   std::function<void(std::chrono::seconds)> sleep_;
   std::function<std::string()> nonce_;
   std::function<void(int)> exit_;
+  // Unix seconds and a monotonic count of seconds (test seams).
+  std::function<long long()> wallClock_;
+  std::function<long long()> monoClock_;
 
   mutable std::mutex lock_;
   bool heartbeatStarted_;
@@ -534,6 +597,7 @@ private:
   std::string licenseKey_;
   std::string sessionToken_;
   std::optional<long long> sessionExpiresIn_;
+  std::optional<SessionClock> sessionClock_;
   std::string lastNonce_;
   std::string rawPayloadB64_;
   std::string signature_;

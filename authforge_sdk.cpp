@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -321,10 +322,11 @@ bool SkipJsonValue(const std::string &json, std::size_t &pos) {
 
 enum class JsonMemberState { Absent, NotString, String, Malformed };
 
-// Looks up `key` among the direct members of a JSON object and decodes its
-// value when that is a string. Unlike a text search this never matches a key
-// of a nested object (a license variable may legitimately be called "hwid").
-JsonMemberState ReadTopLevelJsonString(const std::string &json, const std::string &key, std::string &out) {
+// Looks up `key` among the direct members of a JSON object. A string value is
+// decoded into `out`; any other value is left in `out` as its JSON text.
+// Unlike a text search this never matches a key of a nested object (a
+// license variable may legitimately be called "hwid").
+JsonMemberState ReadTopLevelJsonMember(const std::string &json, const std::string &key, std::string &out) {
   out.clear();
   std::size_t pos = 0;
   SkipJsonWhitespace(json, pos);
@@ -352,7 +354,12 @@ JsonMemberState ReadTopLevelJsonString(const std::string &json, const std::strin
       if (pos < json.size() && json[pos] == '"') {
         return ReadJsonString(json, pos, out) ? JsonMemberState::String : JsonMemberState::Malformed;
       }
-      return SkipJsonValue(json, pos) ? JsonMemberState::NotString : JsonMemberState::Malformed;
+      const std::size_t start = pos;
+      if (!SkipJsonValue(json, pos)) {
+        return JsonMemberState::Malformed;
+      }
+      out = json.substr(start, pos - start);
+      return JsonMemberState::NotString;
     }
     if (!SkipJsonValue(json, pos)) {
       return JsonMemberState::Malformed;
@@ -377,7 +384,7 @@ JsonMemberState ReadTopLevelJsonString(const std::string &json, const std::strin
 // never stand in for a match.
 bool SignedMemberMatches(const std::string &payloadJson, const std::string &key, const std::string &sent) {
   std::string value;
-  switch (ReadTopLevelJsonString(payloadJson, key, value)) {
+  switch (ReadTopLevelJsonMember(payloadJson, key, value)) {
   case JsonMemberState::Absent:
   case JsonMemberState::NotString:
     return true;
@@ -387,6 +394,49 @@ bool SignedMemberMatches(const std::string &payloadJson, const std::string &key,
     return false;
   }
   return false;
+}
+
+// A JSON number of seconds; std::nullopt for anything else.
+std::optional<long long> ParseJsonSeconds(const std::string &text) {
+  if (text.empty() || !(text[0] == '-' || (text[0] >= '0' && text[0] <= '9'))) {
+    return std::nullopt;
+  }
+  char *end = nullptr;
+  const double value = std::strtod(text.c_str(), &end);
+  if (end != text.c_str() + text.size() || !(value > -1e15 && value < 1e15)) {
+    return std::nullopt;
+  }
+  return static_cast<long long>(std::floor(value));
+}
+
+// Seconds a signed session lasts: from the signed `timestamp` (an ISO 8601
+// time or Unix seconds; `wallNow` when absent or unusable) to `end` (the
+// session expiry), lowered to the signed licenseExpiresAt when it is an ISO
+// 8601 time. Measured from the server's own two times, so a local clock that
+// is off by a constant amount does not change it.
+long long SignedSessionLifetime(const std::string &payloadJson, long long end, long long wallNow) {
+  std::string value;
+  if (ReadTopLevelJsonMember(payloadJson, "licenseExpiresAt", value) == JsonMemberState::String) {
+    if (const std::optional<long long> ms = ParseIso8601Ms(value); ms.has_value()) {
+      end = (std::min)(end, *ms / 1000);
+    }
+  }
+  long long issued = wallNow;
+  switch (ReadTopLevelJsonMember(payloadJson, "timestamp", value)) {
+  case JsonMemberState::String:
+    if (const std::optional<long long> ms = ParseIso8601Ms(value); ms.has_value()) {
+      issued = *ms / 1000;
+    }
+    break;
+  case JsonMemberState::NotString:
+    if (const std::optional<long long> seconds = ParseJsonSeconds(value); seconds.has_value()) {
+      issued = *seconds;
+    }
+    break;
+  default:
+    break;
+  }
+  return end - issued;
 }
 
 // Tells the API which SDK and version made the request.
@@ -611,6 +661,12 @@ AuthForgeClient::AuthForgeClient(
       sleep_([](std::chrono::seconds delay) { std::this_thread::sleep_for(delay); }),
       nonce_(GenerateNonceHex32),
       exit_([](int code) { std::exit(code); }),
+      wallClock_([]() { return static_cast<long long>(std::time(nullptr)); }),
+      monoClock_([]() {
+        return static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+      }),
       heartbeatStarted_(false) {
   if (appId_.empty()) {
     throw std::invalid_argument("app_id must be a non-empty string");
@@ -651,6 +707,19 @@ AuthForgeClient::AuthForgeClient(
 
   const std::string trimmedOverride = Trim(hwidOverride);
   hwid_ = trimmedOverride.empty() ? ComputeHwid() : trimmedOverride;
+
+  // The server clamps the session TTL to 1h..7d (24h when not requested). A
+  // background check at least half a TTL apart can miss the whole refresh
+  // window; a warning instead of an error keeps existing apps starting.
+  const int ttl = ttlSeconds_ > 0 ? std::clamp(ttlSeconds_, 3600, 604800) : 86400;
+  if (2LL * heartbeatInterval_ >= ttl) {
+    std::cerr << "AuthForge: heartbeatInterval " << heartbeatInterval_ << "s is at least half the session TTL " << ttl
+              << "s; sessions may lapse between background checks\n";
+  }
+}
+
+void AuthForgeClient::SetAutoRenew(bool enabled) noexcept {
+  autoRenew_ = enabled;
 }
 
 AuthForgeClient::~AuthForgeClient() {
@@ -716,19 +785,8 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
 
   try {
     const std::string nonce = nonce_();
-    std::string body = BuildJsonBody({
-        {"appId", appId_},
-        {"appSecret", appSecret_},
-        {"licenseKey", licenseKey},
-        {"hwid", hwid_},
-        {"nonce", nonce},
-    });
-    if (ttlSeconds_ > 0 && body.size() >= 2 && body.back() == '}') {
-      body.pop_back();
-      body += ",\"ttlSeconds\":" + std::to_string(ttlSeconds_) + "}";
-    }
     std::string usedNonce = nonce;
-    const std::string response = PostJson("/auth/validate", body, &usedNonce);
+    const std::string response = PostJson("/auth/validate", BuildValidateBody(licenseKey, nonce), &usedNonce);
     // The key is passed so the response can be checked against it; nothing is
     // stored because persistToSession is false.
     ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Validate, false, &result);
@@ -888,37 +946,121 @@ void AuthForgeClient::HeartbeatLoop(std::shared_ptr<HeartbeatControl> control) n
   }
 }
 
-bool AuthForgeClient::HeartbeatTick() {
-  std::uint64_t generation = 0;
-  {
-    std::lock_guard<std::mutex> guard(lock_);
-    generation = sessionGeneration_;
-  }
-
-  std::optional<AuthForgeError> failure;
+std::optional<AuthForgeError> AuthForgeClient::CaptureFailure(const std::function<void()> &step) {
   try {
-    if (onlineHeartbeat_) {
-      ServerHeartbeat();
-    } else {
-      GracePeriodCheck();
-    }
-    return true;
+    step();
+    return std::nullopt;
   } catch (const AuthForgeError &exc) {
-    failure = exc;
+    return exc;
   } catch (const std::exception &exc) {
     const std::string message = exc.what();
     const std::string code = ToLower(Trim(message.substr(0, message.find(':'))));
-    failure.emplace(IsErrorCodeToken(code) ? code : "unknown_error", message);
+    return AuthForgeError(IsErrorCodeToken(code) ? code : "unknown_error", message);
   } catch (...) {
-    failure.emplace("unknown_error");
+    return AuthForgeError("unknown_error");
+  }
+}
+
+bool AuthForgeClient::HeartbeatTick() {
+  std::uint64_t generation = 0;
+  std::string rawPayloadB64;
+  std::string signature;
+  long long lifetime = 0;
+  {
+    std::lock_guard<std::mutex> guard(lock_);
+    // Nothing to check without an online session (logged out, ended, or an
+    // offline license file): no request, no callback.
+    if (sessionKind_ != SessionKind::Online || !authenticated_ || sessionToken_.empty()) {
+      return true;
+    }
+    generation = sessionGeneration_;
+    rawPayloadB64 = rawPayloadB64_;
+    signature = signature_;
+    lifetime = sessionClock_.has_value() ? sessionClock_->lifetime : 0;
+  }
+  const bool autoRenew = autoRenew_.load();
+
+  if (onlineHeartbeat_) {
+    std::optional<AuthForgeError> failure = CaptureFailure([&]() { ServerHeartbeat(generation); });
+    if (!failure.has_value()) {
+      return true;
+    }
+    const std::optional<long long> left = SessionSecondsLeft(generation);
+    if (!left.has_value()) {
+      return true;
+    }
+    const bool lapsed = *left <= 0;
+    // An expired or rotated-out token, or a lifetime that ran out while the
+    // server could not be reached: renew instead of ending the session.
+    if (autoRenew && (failure->code() == "session_expired" || (failure->isTransient() && lapsed))) {
+      return RenewInTick(generation, true);
+    }
+    // A transient failure can't extend the session past its lifetime.
+    if (failure->isTransient() && lapsed) {
+      failure.emplace("session_expired");
+    }
+    return ReportTickFailure(generation, *failure);
   }
 
-  // A transient failure can't extend the session past its signed TTL.
-  if (failure->isTransient() && LocalSessionExpired()) {
-    failure.emplace("session_expired");
+  // Default mode: the signed session is re-verified locally.
+  if (const std::optional<AuthForgeError> failure =
+          CaptureFailure([&]() { VerifyStoredSession(rawPayloadB64, signature); });
+      failure.has_value()) {
+    return ReportTickFailure(generation, *failure);
   }
+  const std::optional<long long> left = SessionSecondsLeft(generation);
+  if (!left.has_value()) {
+    return true;
+  }
+  if (*left <= 0) {
+    return autoRenew ? RenewInTick(generation, false)
+                     : ReportTickFailure(generation, AuthForgeError("session_expired"));
+  }
+  // One check-in refreshes the session once at most a fifth of its lifetime
+  // is left, and never later than two intervals before its end, so a failed
+  // check-in is tried again before the session runs out.
+  if (!autoRenew || *left > (std::max)(lifetime / 5, 2LL * heartbeatInterval_)) {
+    return true;
+  }
+  const std::optional<AuthForgeError> failure = CaptureFailure([&]() { ServerHeartbeat(generation); });
+  if (!failure.has_value()) {
+    return true;
+  }
+  if (failure->code() == "session_expired") {
+    return RenewInTick(generation, false);
+  }
+  // The default mode never reported a check-in failure, and an app may treat
+  // any reported background failure as fatal: a transient failure waits for
+  // the next tick.
+  if (failure->isTransient()) {
+    return true;
+  }
+  return ReportTickFailure(generation, *failure);
+}
 
-  const bool fatal = failure->isFatal();
+bool AuthForgeClient::RenewInTick(std::uint64_t generation, bool reportTransient) {
+  const std::optional<AuthForgeError> failure = CaptureFailure([&]() { Renew(generation); });
+  if (!failure.has_value()) {
+    return true;
+  }
+  if (failure->isFatal()) {
+    return ReportTickFailure(generation, *failure);
+  }
+  const std::optional<long long> left = SessionSecondsLeft(generation);
+  if (!left.has_value()) {
+    return true;
+  }
+  // A transient failure keeps the session while it lasts and the next tick
+  // tries again. Online check-ins report it like a transient check-in
+  // failure; the default mode does not report it.
+  if (*left > 0) {
+    return reportTransient ? ReportTickFailure(generation, *failure) : true;
+  }
+  return ReportTickFailure(generation, AuthForgeError("session_expired"));
+}
+
+bool AuthForgeClient::ReportTickFailure(std::uint64_t generation, const AuthForgeError &failure) {
+  const bool fatal = failure.isFatal();
   if (fatal) {
     if (!EndSession(generation)) {
       return true;
@@ -930,22 +1072,39 @@ bool AuthForgeClient::HeartbeatTick() {
     }
   }
   if (!fatal && !onFailure_) {
-    std::cerr << "AuthForge: background check failed (" << failure->code() << "); retrying next interval\n";
+    std::cerr << "AuthForge: background check failed (" << failure.code() << "); retrying next interval\n";
     return true;
   }
-  Fail("heartbeat_failed", &*failure);
+  Fail("heartbeat_failed", &failure);
   return !fatal;
 }
 
-void AuthForgeClient::ServerHeartbeat() {
+void AuthForgeClient::RejectMalformedFailure(const std::string &responseJson) {
+  JsonValue status;
+  ExtractJsonValue(responseJson, "status", status);
+  if (IsSuccessStatus(status)) {
+    return;
+  }
+  JsonValue error;
+  ExtractJsonValue(responseJson, "error", error);
+  const bool failedStatus = status.exists && status.isString && ToLower(Trim(status.value)) == "failed";
+  const bool hasError = error.exists && error.isString && !Trim(error.value).empty();
+  if (!failedStatus || !hasError) {
+    throw AuthForgeError(
+        "unexpected_response",
+        "unexpected_response: status=" + (status.exists ? status.value : std::string("<missing>")) +
+            " error=" + (error.exists ? error.value : std::string("<missing>")));
+  }
+}
+
+void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
   std::string sessionToken;
-  std::string hwid;
-  std::uint64_t generation = 0;
   {
     std::lock_guard<std::mutex> guard(lock_);
+    if (sessionGeneration_ != generation) {
+      return;
+    }
     sessionToken = sessionToken_;
-    hwid = hwid_;
-    generation = sessionGeneration_;
   }
   if (sessionToken.empty()) {
     throw AuthForgeError("missing_session_token");
@@ -956,67 +1115,67 @@ void AuthForgeClient::ServerHeartbeat() {
       {"appId", appId_},
       {"sessionToken", sessionToken},
       {"nonce", nonce},
-      {"hwid", hwid},
+      {"hwid", hwid_},
   });
   std::string usedNonce = nonce;
   const std::string response = PostJson("/auth/heartbeat", body, &usedNonce);
-
-  // Only a well-formed failure ({"status":"failed","error":"<code>"}) is an
-  // AuthForge verdict; anything else must not end the session.
-  JsonValue status;
-  ExtractJsonValue(response, "status", status);
-  if (!IsSuccessStatus(status)) {
-    JsonValue error;
-    ExtractJsonValue(response, "error", error);
-    const bool failedStatus = status.exists && status.isString && ToLower(Trim(status.value)) == "failed";
-    const bool hasError = error.exists && error.isString && !Trim(error.value).empty();
-    if (!failedStatus || !hasError) {
-      throw AuthForgeError(
-          "unexpected_response",
-          "unexpected_response: status=" + (status.exists ? status.value : std::string("<missing>")) +
-              " error=" + (error.exists ? error.value : std::string("<missing>")));
-    }
-  }
+  // A malformed failure body must not end the session.
+  RejectMalformedFailure(response);
   ApplySignedResponse(response, usedNonce, std::nullopt, SigningContext::Heartbeat, true, nullptr, generation);
 }
 
-// Grace period check: no network calls. Re-verifies the signed session that
-// activation stored and fails with session_expired once the grace period
-// (the session TTL) has elapsed.
-void AuthForgeClient::GracePeriodCheck() {
-  std::string rawPayloadB64;
-  std::string signature;
-  std::optional<long long> expiresIn;
+// Starts the session again with the app secret, the license key and this
+// device (the expired token proves nothing); the server never takes a new
+// seat for it. Checked as a login answer.
+void AuthForgeClient::Renew(std::uint64_t generation) {
+  std::string licenseKey;
   {
     std::lock_guard<std::mutex> guard(lock_);
-    rawPayloadB64 = rawPayloadB64_;
-    signature = signature_;
-    expiresIn = sessionExpiresIn_;
+    if (sessionGeneration_ != generation) {
+      return;
+    }
+    licenseKey = licenseKey_;
   }
+  if (licenseKey.empty()) {
+    throw AuthForgeError("missing_license_key");
+  }
+  const std::string nonce = nonce_();
+  std::string usedNonce = nonce;
+  const std::string response = PostJson("/auth/renew", BuildValidateBody(licenseKey, nonce), &usedNonce);
+  RejectMalformedFailure(response);
+  ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Renew, true, nullptr, generation);
+}
 
+// Re-verifies the signed session that activation stored (no network).
+void AuthForgeClient::VerifyStoredSession(const std::string &rawPayloadB64, const std::string &signature) const {
   if (rawPayloadB64.empty() || signature.empty()) {
     throw AuthForgeError("missing_local_verification_state");
   }
   VerifySignature(rawPayloadB64, signature);
-
-  if (!expiresIn.has_value()) {
-    throw AuthForgeError("missing_session_expiry");
-  }
-
-  const long long now = static_cast<long long>(std::time(nullptr));
-  if (now < *expiresIn) {
-    return;
-  }
-  throw AuthForgeError("session_expired");
 }
 
-bool AuthForgeClient::LocalSessionExpired() const {
+std::optional<long long> AuthForgeClient::SessionSecondsLeft(std::uint64_t generation) const {
   std::lock_guard<std::mutex> guard(lock_);
-  return sessionExpiresIn_.has_value() && static_cast<long long>(std::time(nullptr)) >= *sessionExpiresIn_;
+  if (sessionGeneration_ != generation) {
+    return std::nullopt;
+  }
+  return SecondsLeftLocked();
 }
 
-void AuthForgeClient::ValidateAndStore(const std::string &licenseKey) {
-  const std::string nonce = nonce_();
+// elapsed = max(monotonic, wall) since the response arrived: setting the
+// clock back does not stretch a session (the monotonic clock keeps counting)
+// and time asleep still counts (the wall clock keeps counting while a
+// monotonic clock may stop).
+long long AuthForgeClient::SecondsLeftLocked() const {
+  if (sessionClock_.has_value()) {
+    const long long elapsed = (std::max)(monoClock_() - sessionClock_->monoAtReceipt,
+                                         wallClock_() - sessionClock_->wallAtReceipt);
+    return sessionClock_->lifetime - elapsed;
+  }
+  return sessionExpiresIn_.has_value() ? *sessionExpiresIn_ - wallClock_() : 0;
+}
+
+std::string AuthForgeClient::BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const {
   std::string body = BuildJsonBody({
       {"appId", appId_},
       {"appSecret", appSecret_},
@@ -1030,8 +1189,13 @@ void AuthForgeClient::ValidateAndStore(const std::string &licenseKey) {
     body.pop_back();
     body += ",\"ttlSeconds\":" + std::to_string(ttlSeconds_) + "}";
   }
+  return body;
+}
+
+void AuthForgeClient::ValidateAndStore(const std::string &licenseKey) {
+  const std::string nonce = nonce_();
   std::string usedNonce = nonce;
-  const std::string response = PostJson("/auth/validate", body, &usedNonce);
+  const std::string response = PostJson("/auth/validate", BuildValidateBody(licenseKey, nonce), &usedNonce);
   ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Validate);
 }
 
@@ -1095,10 +1259,10 @@ void AuthForgeClient::ApplySignedResponse(
   VerifySignature(rawPayloadB64, signature);
 
   // The server signs the HWID and license key of the request into a validate
-  // payload. Without this comparison a proxy could answer every machine with
-  // the response issued for one purchased license. Check-in payloads and
-  // older servers omit both members.
-  if (context == SigningContext::Validate) {
+  // (and renew) payload. Without this comparison a proxy could answer every
+  // machine with the response issued for one purchased license. Older
+  // servers omit both members.
+  if (context != SigningContext::Heartbeat) {
     const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", hwid_);
     const bool sameLicense = !licenseKey.has_value() || SignedMemberMatches(payloadJson, "licenseKey", *licenseKey);
     if (!sameDevice || !sameLicense) {
@@ -1119,6 +1283,14 @@ void AuthForgeClient::ApplySignedResponse(
   }
   if (!expiresIn.has_value()) {
     throw AuthForgeError("missing_expiresIn");
+  }
+
+  // Both clocks at receipt; the session's lifetime is counted from here.
+  const long long wallAtReceipt = wallClock_();
+  const long long monoAtReceipt = monoClock_();
+  const long long lifetime = SignedSessionLifetime(payloadJson, *expiresIn, wallAtReceipt);
+  if (lifetime <= 0) {
+    throw AuthForgeError("session_expired");
   }
 
   if (validateOnlyOut != nullptr) {
@@ -1184,6 +1356,7 @@ void AuthForgeClient::ApplySignedResponse(
     }
     sessionToken_ = sessionToken;
     sessionExpiresIn_ = *expiresIn;
+    sessionClock_ = SessionClock{lifetime, wallAtReceipt, monoAtReceipt};
     lastNonce_ = expectedNonce;
     rawPayloadB64_ = rawPayloadB64;
     signature_ = signature;
@@ -1192,10 +1365,10 @@ void AuthForgeClient::ApplySignedResponse(
       keyId_ = *keyId;
     }
     sessionDataJson_ = payloadJson;
-    // Activation replaces the variables (and clears them when the server
-    // sends none). A check-in payload carries no variables, so the stored
-    // ones stay unless it does bring replacements.
-    const bool activation = context == SigningContext::Validate;
+    // Activation and renewal replace the variables (and clear them when the
+    // server sends none). A check-in payload carries no variables, so the
+    // stored ones stay unless it does bring replacements.
+    const bool activation = context != SigningContext::Heartbeat;
     if (const std::optional<std::string> appVars = ExtractTopLevelObject(payloadJson, "appVariables"); appVars.has_value()) {
       appVariablesJson_ = *appVars;
     } else if (activation) {
@@ -1368,6 +1541,7 @@ bool AuthForgeClient::EndSession(std::optional<std::uint64_t> expectedGeneration
     licenseKey_.clear();
     sessionToken_.clear();
     sessionExpiresIn_ = std::nullopt;
+    sessionClock_.reset();
     lastNonce_.clear();
     rawPayloadB64_.clear();
     signature_.clear();
@@ -1387,9 +1561,20 @@ bool AuthForgeClient::IsAuthenticated() const {
   std::lock_guard<std::mutex> guard(lock_);
   switch (sessionKind_) {
   case SessionKind::Online:
-    return authenticated_ && !sessionToken_.empty();
-  case SessionKind::Offline:
-    return authenticated_ && offlineLicense_.has_value();
+    // Expired by the clock rule even before the next background check.
+    return authenticated_ && !sessionToken_.empty() && SecondsLeftLocked() > 0;
+  case SessionKind::Offline: {
+    if (!authenticated_ || !offlineLicense_.has_value()) {
+      return false;
+    }
+    // A dated file stops working when its expiresAt passes, not only at the
+    // next LoginFromFile.
+    if (!offlineLicense_->expiresAt.has_value()) {
+      return true;
+    }
+    const std::optional<long long> expiresAtMs = ParseIso8601Ms(*offlineLicense_->expiresAt);
+    return expiresAtMs.has_value() && wallClock_() * 1000 < *expiresAtMs;
+  }
   case SessionKind::None:
     return false;
   }
