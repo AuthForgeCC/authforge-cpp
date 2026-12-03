@@ -491,6 +491,52 @@ int main(int argc, char **argv) {
   // 7. Transport failures: one retry, one callback.
   ExpectTick("network error", {TransportDown(false)}, {"network_error", false, 2, {2}, "url_error: "});
   ExpectTick("timeout", {TransportDown(true)}, {"timeout", false, 2, {2}, "url_error: "});
+  {
+    // A transfer that failed after the server started answering is not sent
+    // again: the server has handled it.
+    Response cut = TransportDown(false);
+    cut.responseStarted = true;
+    ExpectTick("cut mid-answer", {cut}, {"network_error", false, 1, {}, "url_error: "});
+  }
+
+  // 7b. Every attempt carries a fresh nonce (the transport retry and the
+  // rate-limit retries), and the answer is checked against the nonce of the
+  // attempt that produced it.
+  {
+    const auto nonceOf = [](const std::string &body) {
+      const std::string marker = "\"nonce\":\"";
+      const std::size_t start = body.find(marker);
+      return start == std::string::npos ? std::string()
+                                        : body.substr(start + marker.size(), body.find('"', start + marker.size()) -
+                                                                                 start - marker.size());
+    };
+    Harness h;
+    Access::SetNonces(*h.client, {"nonce-attempt-1", "nonce-validate-001"});
+    h.Script({TransportDown(false), Signed(validateSuccess)});
+    Check(h.client->Login("KEY-0000"), "lost validate answer: login succeeds on the retry");
+    const auto bodies = h.Bodies();
+    Check(bodies.size() == 2 && nonceOf(bodies[0]) == "nonce-attempt-1" && nonceOf(bodies[1]) == "nonce-validate-001",
+          "lost validate answer: the retry carries a fresh nonce");
+    Check(h.Sleeps() == std::vector<int>{2}, "lost validate answer: one 2 s delay");
+
+    Harness r;
+    Access::SetNonces(*r.client, {"nonce-rate-1", "nonce-rate-2", kHeartbeatNonce});
+    r.Script({Failed(429, "rate_limited"), Failed(429, "rate_limited"), Signed(heartbeatSuccess)});
+    r.Seed();
+    Check(Access::Tick(*r.client) && r.recorder->Records().empty(), "rate-limited check-in: third attempt succeeds");
+    const auto rateBodies = r.Bodies();
+    Check(rateBodies.size() == 3 && nonceOf(rateBodies[0]) == "nonce-rate-1" &&
+              nonceOf(rateBodies[1]) == "nonce-rate-2" && nonceOf(rateBodies[2]) == kHeartbeatNonce,
+          "rate-limited check-in: a fresh nonce per attempt");
+
+    // An answer signed for an earlier attempt's nonce is refused.
+    Harness s;
+    Access::SetNonces(*s.client, {"nonce-validate-001", "nonce-attempt-2"});
+    s.Script({TransportDown(true), Signed(validateSuccess)});
+    Check(!s.client->Login("KEY-0000"), "stale nonce: the first attempt's answer is refused on the retry");
+    const auto records = s.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "nonce_mismatch", "stale nonce: nonce_mismatch");
+  }
 
   // 8. TTL promotion: a transient failure past the signed TTL is session_expired.
   {

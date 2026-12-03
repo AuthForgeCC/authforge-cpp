@@ -478,6 +478,9 @@ private:
   struct HttpResponse {
     bool transportOk = false;
     bool timedOut = false;
+    /// The transfer failed after an HTTP response had started to arrive:
+    /// the server answered, so the request is not sent again.
+    bool responseStarted = false;
     std::string transportError;
     long status = 0;
     std::string body;

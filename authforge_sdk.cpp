@@ -1412,15 +1412,27 @@ std::string AuthForgeClient::PostJson(const std::string &path, const std::string
   const std::string url = apiBaseUrl_ + path;
   std::string mutableBody = bodyJson;
   std::string currentNonce = ExtractNonceFromBody(mutableBody).value_or("");
+  // Every attempt carries a nonce of its own: the server may have recorded
+  // the previous one (a lost answer to a processed request), and the answer
+  // is checked against the nonce of the attempt that produced it.
+  const auto freshNonce = [&]() {
+    if (ExtractNonceFromBody(mutableBody).has_value()) {
+      currentNonce = nonce_();
+      mutableBody = RefreshNonceInBody(mutableBody, currentNonce);
+    }
+  };
   bool networkRetried = false;
   std::size_t rateAttempt = 0;
 
   while (true) {
     const HttpResponse response = transport_(url, mutableBody, static_cast<long>(requestTimeout_));
     if (!response.transportOk) {
-      if (!networkRetried) {
+      // Sent once more only when no HTTP response arrived (refused, reset,
+      // closed before an answer, timeout); any answer is final.
+      if (!networkRetried && !response.responseStarted) {
         networkRetried = true;
         sleep_(std::chrono::seconds(kNetworkRetryDelay));
+        freshNonce();
         continue;
       }
       throw AuthForgeError(response.timedOut ? "timeout" : "network_error", "url_error: " + response.transportError);
@@ -1445,8 +1457,7 @@ std::string AuthForgeClient::PostJson(const std::string &path, const std::string
         ExtractServerError(trimmed) == "rate_limited" || (response.status == 429 && !hasErrorCode);
     if (isRateLimited && rateAttempt < kRateLimitRetryDelays.size()) {
       sleep_(std::chrono::seconds(kRateLimitRetryDelays[rateAttempt]));
-      currentNonce = nonce_();
-      mutableBody = RefreshNonceInBody(mutableBody, currentNonce);
+      freshNonce();
       ++rateAttempt;
       continue;
     }
@@ -1502,6 +1513,8 @@ AuthForgeClient::HttpResponse AuthForgeClient::CurlPost(const std::string &url, 
 
   if (rc != CURLE_OK) {
     response.timedOut = rc == CURLE_OPERATION_TIMEDOUT;
+    // A status code means the server had started to answer.
+    response.responseStarted = code > 0;
     response.transportError = curl_easy_strerror(rc);
     return response;
   }
