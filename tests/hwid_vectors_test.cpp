@@ -14,6 +14,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -304,6 +305,34 @@ int main(int argc, char **argv) {
     const std::string second = makeClient("")->GetHwid();
     Check(first.size() == 64, "HWID is 64 hex chars");
     Check(first == second, "HWID is stable across clients");
+
+    // Reinstall safety (P1-23): a reinstalled app constructs a fresh client,
+    // possibly started from another working directory. It must send the same
+    // HWID, or the reinstall takes a second seat.
+    {
+      namespace fs = std::filesystem;
+      const fs::path original = fs::current_path();
+      const fs::path elsewhere =
+          fs::temp_directory_path() /
+          ("authforge-reinstall-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+      fs::create_directories(elsewhere);
+      fs::current_path(elsewhere);
+      std::string fromElsewhere;
+      std::string sourceElsewhere;
+      try {
+        const auto moved = makeClient("");
+        fromElsewhere = moved->GetHwid();
+        sourceElsewhere = moved->GetHwidSource();
+      } catch (...) {
+        fs::current_path(original);
+        fs::remove_all(elsewhere);
+        throw;
+      }
+      fs::current_path(original);
+      fs::remove_all(elsewhere);
+      Check(fromElsewhere == first, "HWID is the same from another working directory (reinstall)");
+      Check(sourceElsewhere == client->GetHwidSource(), "HWID source is the same from another working directory");
+    }
 
     std::string reason;
     const std::optional<std::string> osMachineId = HwidTestAccess::ReadOsMachineId(reason);
