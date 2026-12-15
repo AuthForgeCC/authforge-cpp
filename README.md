@@ -1,6 +1,6 @@
 # AuthForge C++ SDK
 
-Official C++ SDK for [AuthForge](https://authforge.cc): credit-based license key authentication with Ed25519-verified responses.
+Official C++ SDK for [AuthForge](https://authforge.cc): software licensing with license keys, HWID locking and Ed25519-verified responses.
 
 **CMake library.** One public header (`authforge_sdk.h`) and two implementation files (`authforge_sdk.cpp`, `authforge_offline.cpp`) packaged as `authforge_sdk`, linking **libsodium** (Ed25519), **OpenSSL** (SHA and helpers), and **libcurl** (HTTP). Targets C++17. Works on Windows (MSVC), Linux (GCC/Clang), and macOS (Clang).
 
