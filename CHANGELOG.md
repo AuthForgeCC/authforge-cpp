@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1
+
+### Package
+
+- The README tagline describes the SDK as software licensing with license keys, HWID locking and Ed25519-verified responses, instead of license key authentication.
+- No code changes: the SDK behaves exactly as 3.0.0 and only reports version 3.0.1 (`authforge-cpp/3.0.1` in the `X-AuthForge-SDK` header).
+
 ## 3.0.0
 
 Read the behaviour changes before upgrading: an app written for 2.0.1 that relied on the SDK to exit the process keeps running after a revocation unless it handles the failure or calls `SetExitOnFailure(true)`.
