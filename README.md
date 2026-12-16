@@ -26,6 +26,7 @@ Everything in this list ships in `authforge_sdk.h` / `authforge_sdk.cpp` today:
 - **Session renewal** (on by default; `SetAutoRenew(false)` turns it off): a running app's session is refreshed and renewed instead of ending at the end of its TTL. Expiry is measured on a monotonic clock and the wall clock, so setting the clock back does not extend a session.
 - **Offline license files (`.authforge`)**: `LoginFromFile()` / `VerifyLicenseFile()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `ActivateOffline(key, path)` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, verifies it locally and writes it atomically (see [Self-serve offline activation](#self-serve-offline-activation)).
+- **Update windows**: `GetUpdatesUntil()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session. It blocks the caller's IP address only when asked (`blacklistIp` is `false` by default, as on the server).
 - **Grace period duration control** (`ttlSeconds`) with server-side clamping to `[3600, 604800]`.
 - **App variables / license variables** for feature flags and tiered licensing, readable for the whole session (online check-ins keep them).
@@ -190,6 +191,7 @@ A desktop app with online check-ins running 6h/day at a 15-minute interval burns
 | `GetSessionDataJson()` | `std::optional<std::string>` | Full decoded payload JSON |
 | `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON from the last `Login()` or offline file (if present); kept across online check-ins |
 | `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON from the last `Login()` or offline file (if present); kept across online check-ins |
+| `GetUpdatesUntil()` | `std::optional<std::string>` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `std::nullopt` when the license has none. Informational: see [Update windows](#update-windows) |
 
 ## Grace period and online check-ins
 
@@ -295,6 +297,32 @@ An empty license key or a missing App Secret throws `std::invalid_argument` with
 | `file_write_failed` | transient | Writing `path` failed (permissions, disk); the client is not authenticated. Retrying is free for the same machine |
 | `unexpected_response` | transient | Malformed response (for example a success without a file) |
 | others | as in [Failure Handling](#failure-handling) | `invalid_key`, `revoked`, `no_credits`, `rate_limited`, `network_error`, ... |
+
+## Update windows
+
+A license can carry `updatesUntil`: the date up to which the customer is entitled to new versions. You set it when you create the license, or a commerce mapping sets it from the purchase and moves it forward on each renewal. The SDK reports the date and decides nothing from it. A license whose window has ended logs in like any other, so what an out-of-window build does is your app's choice: compare the date with the build's own date.
+
+```cpp
+// Written into the app by your build.
+const std::string kBuildDate = "2027-02-10T00:00:00Z";
+
+if (client.Login(licenseKey)) {
+  // An ISO 8601 string, or std::nullopt: the license has no window.
+  if (const std::optional<std::string> updatesUntil = client.GetUpdatesUntil()) {
+    const auto windowEnd = authforge::ParseIso8601Ms(*updatesUntil);
+    const auto built = authforge::ParseIso8601Ms(kBuildDate);
+    if (windowEnd && built && *built > *windowEnd) {
+      // This build is newer than the customer's update window:
+      // point them at the renewal, or at the last version they are entitled to.
+    }
+  }
+}
+```
+
+- `GetUpdatesUntil()` reads the latest signed payload: the login, a renewal, and every check-in. With `authforge::OnlineHeartbeat::On` a renewed subscription reaches a running app at its next check-in.
+- `ValidateLicense()` returns it as `updatesUntil` on a successful result; it is `std::nullopt` when the license has no window.
+- In an offline file it is the value at the time the file was made (`GetOfflineLicense()->updatesUntil`, also `GetUpdatesUntil()`). A later renewal reaches that machine only with a new file.
+- `std::nullopt` means the license has no window, not that it has ended. The usual reading is "no limit".
 
 ## Migrating from heartbeatMode
 

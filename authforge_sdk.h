@@ -80,6 +80,10 @@ struct ValidateLicenseResult {
   bool licenseExpirationKnown = false;
   /// ISO 8601 when `licenseExpirationKnown` and key is dated; empty when lifetime.
   std::string licenseExpiresAt;
+  /// ISO 8601 end of the license's update window; std::nullopt when the
+  /// license has none. Compare it with your build's date to decide whether
+  /// this customer is entitled to the version. The SDK decides nothing from it.
+  std::optional<std::string> updatesUntil;
   std::optional<int> maxHwidSlots;
   std::optional<int> hwidCount;
   std::optional<std::string> licenseLabel;
@@ -151,6 +155,9 @@ struct OfflineLicense {
   bool licenseExpirationKnown = false;
   /// License expiry when `licenseExpirationKnown` and dated; empty when lifetime.
   std::string licenseExpiresAt;
+  /// ISO 8601 end of the license's update window when the file was made;
+  /// std::nullopt when it had none.
+  std::optional<std::string> updatesUntil;
   /// Raw JSON object text (empty when absent).
   std::string licenseVariablesJson;
   std::string appVariablesJson;
@@ -414,6 +421,14 @@ public:
   /// them: a check-in response carries no variables.
   std::optional<std::string> GetAppVariablesJson() const;
   std::optional<std::string> GetLicenseVariablesJson() const;
+  /// The end of the license's update window (ISO 8601), or std::nullopt when
+  /// the license has none or the client holds no session. It comes from the
+  /// latest signed payload: a login, a renewal, a check-in (so it follows a
+  /// renewal of the customer's subscription while the app runs with online
+  /// check-ins), or the offline file, where it is the value at the time the
+  /// file was made. The SDK decides nothing from it: a license whose window
+  /// has ended logs in like any other. Compare it with the date of your build.
+  std::optional<std::string> GetUpdatesUntil() const;
 
   /// The HWID this client sends to AuthForge (or hwidOverride). Customers on
   /// air-gapped machines report this value to the operator so an offline

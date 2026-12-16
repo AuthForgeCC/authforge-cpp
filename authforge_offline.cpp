@@ -701,6 +701,12 @@ VerifyLicenseFileResult VerifyLicenseFile(
       license.licenseExpiresAt = licenseExp->stringValue;
     }
   }
+  // The end of the update window counts only when it is a non-empty string;
+  // nothing is decided from it here.
+  if (const JsonNode *updatesUntil = root.Get("updatesUntil");
+      updatesUntil != nullptr && updatesUntil->kind == JsonNode::Kind::String && !updatesUntil->stringValue.empty()) {
+    license.updatesUntil = updatesUntil->stringValue;
+  }
   if (const JsonNode *vars = root.Get("licenseVariables"); vars != nullptr && vars->kind == JsonNode::Kind::Object) {
     license.licenseVariablesJson = vars->raw;
   }

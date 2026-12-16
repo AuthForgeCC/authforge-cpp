@@ -423,6 +423,20 @@ JsonMemberState ReadTopLevelJsonMember(const std::string &json, const std::strin
   }
 }
 
+// The `updatesUntil` of a signed payload (a login, renewal or check-in answer,
+// or an offline license file): the end of the license's update window as the
+// server signed it, an ISO 8601 string. std::nullopt when the license has no
+// window, which is also what a value that is not a non-empty string counts
+// as. The SDK reports it and decides nothing from it: a license whose window
+// has ended logs in like any other.
+std::optional<std::string> UpdatesUntilFrom(const std::string &payloadJson) {
+  std::string value;
+  if (ReadTopLevelJsonMember(payloadJson, "updatesUntil", value) == JsonMemberState::String && !value.empty()) {
+    return value;
+  }
+  return std::nullopt;
+}
+
 // True unless the signed payload names a different value for `key` than the
 // one this client sent. A payload without the member (older servers) passes;
 // one that cannot be read does not, so a value this reader cannot decode can
@@ -1468,6 +1482,7 @@ void AuthForgeClient::ApplySignedResponse(
         validateOnlyOut->licenseExpiresAt = le.value;
       }
     }
+    validateOnlyOut->updatesUntil = UpdatesUntilFrom(payloadJson);
     validateOnlyOut->maxHwidSlots.reset();
     if (const std::optional<long long> mh = ExtractJsonInt(payloadJson, "maxHwidSlots"); mh.has_value()) {
       validateOnlyOut->maxHwidSlots = static_cast<int>(*mh);
@@ -1824,6 +1839,14 @@ std::optional<std::string> AuthForgeClient::GetLicenseVariablesJson() const {
     return std::nullopt;
   }
   return licenseVariablesJson_;
+}
+
+std::optional<std::string> AuthForgeClient::GetUpdatesUntil() const {
+  std::lock_guard<std::mutex> guard(lock_);
+  if (sessionDataJson_.empty()) {
+    return std::nullopt;
+  }
+  return UpdatesUntilFrom(sessionDataJson_);
 }
 
 namespace {

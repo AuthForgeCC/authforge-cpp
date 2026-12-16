@@ -1,7 +1,7 @@
 {
   "format": "authforge-license-file",
   "version": 1,
-  "description": "Cross-SDK conformance vectors for offline .authforge license files. Verify order: bad_armor -> bad_signature -> unsupported_version -> malformed_payload -> wrong_app -> expired -> hwid_mismatch. Signature is Ed25519 over the UTF-8 bytes of the base64 payload string.",
+  "description": "Cross-SDK conformance vectors for offline .authforge license files. Verify order: bad_armor -> bad_signature -> unsupported_version -> malformed_payload -> wrong_app -> expired -> hwid_mismatch. Signature is Ed25519 over the UTF-8 bytes of the base64 payload string. A case with expectUpdatesUntil: the verified license must report that update-window end (the payload's updatesUntil); null means it must report none.",
   "keys": {
     "signingPublicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
     "wrongPublicKey": "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=",
@@ -45,7 +45,8 @@
         "appVariables": {
           "theme": "dark"
         }
-      }
+      },
+      "expectUpdatesUntil": null
     },
     {
       "name": "good_bound_second_hwid",
@@ -86,6 +87,80 @@
       "now": "2026-09-11T12:00:00.000Z",
       "file": "-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: test-app\nLicense: TEST-KEY0-0000-0000\nKey-Id: kid-test-0001\nExpires-At: 2027-01-01T00:00:00.000Z\n\neyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1h\ncHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMCIsImp0aSI6IjAw\nMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwOCIsImtpZCI6ImtpZC10\nZXN0LTAwMDEiLCJpc3N1ZWRBdCI6IjIwMjYtMDktMTFUMTE6MDA6MDAuMDAwWiIs\nImV4cGlyZXNBdCI6IjIwMjctMDEtMDFUMDA6MDA6MDAuMDAwWiIsImh3aWQiOnsi\nbW9kZSI6ImJvdW5kIiwiaHdpZHMiOlsidGVzdGh3aWQiXX19\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\n/sdBxdSl13mXSrB517PHP6PHd9ZtIjWcXLdlSR1IwP/AWTWBBxpnsznvSQ+WH3d9\nLKfJJSWvddda4gzj5TuNBQ==\n-----END AUTHFORGE SIGNATURE-----\n",
       "expect": "ok"
+    },
+    {
+      "name": "good_updates_until",
+      "description": "The payload carries updatesUntil, the end of the license's update window; the verified license reports it.",
+      "appId": "test-app",
+      "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+      "hwid": "testhwid",
+      "now": "2026-09-11T12:00:00.000Z",
+      "file": "-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: test-app\nLicense: TEST-KEY0-0000-0000\nKey-Id: kid-test-0001\nExpires-At: 2027-01-01T00:00:00.000Z\n\neyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1h\ncHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMCIsImp0aSI6IjAw\nMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwYiIsImtpZCI6ImtpZC10\nZXN0LTAwMDEiLCJpc3N1ZWRBdCI6IjIwMjYtMDktMTFUMTE6MDA6MDAuMDAwWiIs\nImV4cGlyZXNBdCI6IjIwMjctMDEtMDFUMDA6MDA6MDAuMDAwWiIsImh3aWQiOnsi\nbW9kZSI6ImJvdW5kIiwiaHdpZHMiOlsidGVzdGh3aWQiLCJzZWNvbmQtbWFjaGlu\nZSJdfSwibGFiZWwiOiJWZWN0b3IgbGljZW5zZSIsImxpY2Vuc2VFeHBpcmVzQXQi\nOm51bGwsInVwZGF0ZXNVbnRpbCI6IjIwMjctMDMtMDFUMDA6MDA6MDAuMDAwWiIs\nImxpY2Vuc2VWYXJpYWJsZXMiOnsidGllciI6InBybyIsInNlYXRzIjozLCJiZXRh\nIjp0cnVlfSwiYXBwVmFyaWFibGVzIjp7InRoZW1lIjoiZGFyayJ9fQ==\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\nsx3aXMFdEDzS5Qp32zr/i/uIS1rTpKISrAByEWgo8y6QGUFloBQY1oFQLIsFfr6P\nk8WEsYDYQ490/SLC/U2fDQ==\n-----END AUTHFORGE SIGNATURE-----\n",
+      "expect": "ok",
+      "payloadBase64": "eyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMCIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwYiIsImtpZCI6ImtpZC10ZXN0LTAwMDEiLCJpc3N1ZWRBdCI6IjIwMjYtMDktMTFUMTE6MDA6MDAuMDAwWiIsImV4cGlyZXNBdCI6IjIwMjctMDEtMDFUMDA6MDA6MDAuMDAwWiIsImh3aWQiOnsibW9kZSI6ImJvdW5kIiwiaHdpZHMiOlsidGVzdGh3aWQiLCJzZWNvbmQtbWFjaGluZSJdfSwibGFiZWwiOiJWZWN0b3IgbGljZW5zZSIsImxpY2Vuc2VFeHBpcmVzQXQiOm51bGwsInVwZGF0ZXNVbnRpbCI6IjIwMjctMDMtMDFUMDA6MDA6MDAuMDAwWiIsImxpY2Vuc2VWYXJpYWJsZXMiOnsidGllciI6InBybyIsInNlYXRzIjozLCJiZXRhIjp0cnVlfSwiYXBwVmFyaWFibGVzIjp7InRoZW1lIjoiZGFyayJ9fQ==",
+      "signatureBase64": "sx3aXMFdEDzS5Qp32zr/i/uIS1rTpKISrAByEWgo8y6QGUFloBQY1oFQLIsFfr6Pk8WEsYDYQ490/SLC/U2fDQ==",
+      "payload": {
+        "v": 1,
+        "typ": "authforge-license",
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0000",
+        "jti": "00000000-0000-4000-8000-00000000000b",
+        "kid": "kid-test-0001",
+        "issuedAt": "2026-09-11T11:00:00.000Z",
+        "expiresAt": "2027-01-01T00:00:00.000Z",
+        "hwid": {
+          "mode": "bound",
+          "hwids": [
+            "testhwid",
+            "second-machine"
+          ]
+        },
+        "label": "Vector license",
+        "licenseExpiresAt": null,
+        "updatesUntil": "2027-03-01T00:00:00.000Z",
+        "licenseVariables": {
+          "tier": "pro",
+          "seats": 3,
+          "beta": true
+        },
+        "appVariables": {
+          "theme": "dark"
+        }
+      },
+      "expectUpdatesUntil": "2027-03-01T00:00:00.000Z"
+    },
+    {
+      "name": "good_updates_until_ended",
+      "description": "An update window that ended years before now. The file still verifies: the date is reported, and nothing is decided from it.",
+      "appId": "test-app",
+      "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+      "hwid": "testhwid",
+      "now": "2026-09-11T12:00:00.000Z",
+      "file": "-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: test-app\nLicense: TEST-KEY0-0000-0000\nKey-Id: kid-test-0001\nExpires-At: 2027-01-01T00:00:00.000Z\n\neyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1h\ncHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMCIsImp0aSI6IjAw\nMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwYyIsImtpZCI6ImtpZC10\nZXN0LTAwMDEiLCJpc3N1ZWRBdCI6IjIwMjYtMDktMTFUMTE6MDA6MDAuMDAwWiIs\nImV4cGlyZXNBdCI6IjIwMjctMDEtMDFUMDA6MDA6MDAuMDAwWiIsImh3aWQiOnsi\nbW9kZSI6ImJvdW5kIiwiaHdpZHMiOlsidGVzdGh3aWQiLCJzZWNvbmQtbWFjaGlu\nZSJdfSwibGFiZWwiOiJWZWN0b3IgbGljZW5zZSIsImxpY2Vuc2VFeHBpcmVzQXQi\nOm51bGwsInVwZGF0ZXNVbnRpbCI6IjIwMjAtMDEtMDFUMDA6MDA6MDAuMDAwWiIs\nImxpY2Vuc2VWYXJpYWJsZXMiOnsidGllciI6InBybyIsInNlYXRzIjozLCJiZXRh\nIjp0cnVlfSwiYXBwVmFyaWFibGVzIjp7InRoZW1lIjoiZGFyayJ9fQ==\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\n3BNz02sIWiRBUW3taQRu+PQjKk5lvSem4L7fcN0mS8ZXM4MrG5YhrW5JTZ30BUbJ\npew1coM55k0lQyI1bdEiDQ==\n-----END AUTHFORGE SIGNATURE-----\n",
+      "expect": "ok",
+      "expectUpdatesUntil": "2020-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "good_updates_until_not_a_string",
+      "description": "updatesUntil is a number. The file still verifies and the license reports no update window.",
+      "appId": "test-app",
+      "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+      "hwid": "testhwid",
+      "now": "2026-09-11T12:00:00.000Z",
+      "file": "-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: test-app\nLicense: TEST-KEY0-0000-0000\nKey-Id: kid-test-0001\nExpires-At: 2027-01-01T00:00:00.000Z\n\neyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1h\ncHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMCIsImp0aSI6IjAw\nMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwZCIsImtpZCI6ImtpZC10\nZXN0LTAwMDEiLCJpc3N1ZWRBdCI6IjIwMjYtMDktMTFUMTE6MDA6MDAuMDAwWiIs\nImV4cGlyZXNBdCI6IjIwMjctMDEtMDFUMDA6MDA6MDAuMDAwWiIsImh3aWQiOnsi\nbW9kZSI6ImJvdW5kIiwiaHdpZHMiOlsidGVzdGh3aWQiLCJzZWNvbmQtbWFjaGlu\nZSJdfSwibGFiZWwiOiJWZWN0b3IgbGljZW5zZSIsImxpY2Vuc2VFeHBpcmVzQXQi\nOm51bGwsInVwZGF0ZXNVbnRpbCI6MTgwMzM0MDgwMCwibGljZW5zZVZhcmlhYmxl\ncyI6eyJ0aWVyIjoicHJvIiwic2VhdHMiOjMsImJldGEiOnRydWV9LCJhcHBWYXJp\nYWJsZXMiOnsidGhlbWUiOiJkYXJrIn19\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\nlLuVS3ySnMV+TSxUMKapv50jejXN5Qp5iLTPzzhH1M56Yh0ECrJcrQXx1+momjs4\nRbVqPZngx0JFfDUy1ahdBw==\n-----END AUTHFORGE SIGNATURE-----\n",
+      "expect": "ok",
+      "expectUpdatesUntil": null
+    },
+    {
+      "name": "good_updates_until_empty",
+      "description": "updatesUntil is an empty string. The file still verifies and the license reports no update window.",
+      "appId": "test-app",
+      "publicKey": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+      "hwid": "testhwid",
+      "now": "2026-09-11T12:00:00.000Z",
+      "file": "-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: test-app\nLicense: TEST-KEY0-0000-0000\nKey-Id: kid-test-0001\nExpires-At: 2027-01-01T00:00:00.000Z\n\neyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1h\ncHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMCIsImp0aSI6IjAw\nMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwZSIsImtpZCI6ImtpZC10\nZXN0LTAwMDEiLCJpc3N1ZWRBdCI6IjIwMjYtMDktMTFUMTE6MDA6MDAuMDAwWiIs\nImV4cGlyZXNBdCI6IjIwMjctMDEtMDFUMDA6MDA6MDAuMDAwWiIsImh3aWQiOnsi\nbW9kZSI6ImJvdW5kIiwiaHdpZHMiOlsidGVzdGh3aWQiLCJzZWNvbmQtbWFjaGlu\nZSJdfSwibGFiZWwiOiJWZWN0b3IgbGljZW5zZSIsImxpY2Vuc2VFeHBpcmVzQXQi\nOm51bGwsInVwZGF0ZXNVbnRpbCI6IiIsImxpY2Vuc2VWYXJpYWJsZXMiOnsidGll\nciI6InBybyIsInNlYXRzIjozLCJiZXRhIjp0cnVlfSwiYXBwVmFyaWFibGVzIjp7\nInRoZW1lIjoiZGFyayJ9fQ==\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\nuayIwKASCpz4HSvT/PP/ZcD0xwcm7GVvJb1JdUf+QXIPyiYf/fLhNlNQUhSR15D5\nqBBBppiVGkQGjXLq93VQBw==\n-----END AUTHFORGE SIGNATURE-----\n",
+      "expect": "ok",
+      "expectUpdatesUntil": null
     },
     {
       "name": "good_crlf_rewrapped_with_junk",

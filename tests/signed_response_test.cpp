@@ -597,6 +597,81 @@ void TestSelfBanThrows(const Signer &signer) {
   Check(thrown == "missing_license_key", "selfban: no key and no session throws invalid_argument (got " + thrown + ")");
 }
 
+// updatesUntil, the end of the license's update window, is reported when the
+// signed payload has one as a non-empty string, and only then. Nothing is
+// decided from it.
+void TestUpdatesUntil(const Signer &signer) {
+  const std::string bound = Bound(Quoted(kHwid), Quoted(kLicenseKey));
+  const auto window = [](const std::string &json) { return ",\"updatesUntil\":" + json; };
+
+  Session s(signer);
+  Check(!s.client->GetUpdatesUntil().has_value(), "update window: none before a login");
+
+  // No window on the license.
+  s.Reply(signer.Respond(Payload("session.login.token", bound)));
+  authforge::ValidateLicenseResult validated = s.client->ValidateLicense(kLicenseKey);
+  Check(validated.valid && !validated.updatesUntil.has_value(),
+        "update window: ValidateLicense reports none for a license without one (got " +
+            Shown(validated.updatesUntil) + ")");
+
+  s.Reply(signer.Respond(Payload("session.login.token", bound + window("\"2027-03-01T00:00:00.000Z\""))));
+  validated = s.client->ValidateLicense(kLicenseKey);
+  Check(validated.valid && Shown(validated.updatesUntil) == "2027-03-01T00:00:00.000Z",
+        "update window: ValidateLicense reports it (got " + Shown(validated.updatesUntil) + ")");
+  // ValidateLicense starts no session, so the client itself reports nothing.
+  Check(!s.client->GetUpdatesUntil().has_value(), "update window: ValidateLicense leaves the client without one");
+
+  // A window that ended long ago: the license validates and logs in as any other.
+  s.Reply(signer.Respond(Payload("session.login.token", bound + window("\"2020-01-01T00:00:00.000Z\""))));
+  validated = s.client->ValidateLicense(kLicenseKey);
+  Check(validated.valid && Shown(validated.updatesUntil) == "2020-01-01T00:00:00.000Z",
+        "update window: an ended window validates (got " + validated.errorCode + ")");
+  Check(s.client->Login(kLicenseKey), "update window: an ended window logs in");
+  Check(s.client->IsAuthenticated(), "update window: authenticated with an ended window");
+  Check(Shown(s.client->GetUpdatesUntil()) == "2020-01-01T00:00:00.000Z",
+        "update window: the client reports the login's date (got " + Shown(s.client->GetUpdatesUntil()) + ")");
+
+  // A check-in is the latest signed payload: its date replaces the login's.
+  s.Reply(signer.Respond(Payload("session.checkin.token", window("\"2028-03-01T00:00:00.000Z\""))));
+  Check(Access::Tick(*s.client), "update window: check-in with a later date ok");
+  Check(Shown(s.client->GetUpdatesUntil()) == "2028-03-01T00:00:00.000Z",
+        "update window: the check-in's date replaces the login's (got " + Shown(s.client->GetUpdatesUntil()) + ")");
+  s.Reply(signer.Respond(Payload("session.checkin.token")));
+  Check(Access::Tick(*s.client), "update window: check-in without a date ok");
+  Check(!s.client->GetUpdatesUntil().has_value(),
+        "update window: a check-in without a date leaves none (got " + Shown(s.client->GetUpdatesUntil()) + ")");
+  Check(s.client->IsAuthenticated(), "update window: still authenticated");
+
+  // Anything but a non-empty string is no window.
+  for (const char *bad : {"\"\"", "null", "1803340800", "{\"date\":\"2027-03-01\"}"}) {
+    const std::string label = std::string("update window: ") + bad;
+    s.Reply(signer.Respond(Payload("session.login.token", bound + window(bad))));
+    validated = s.client->ValidateLicense(kLicenseKey);
+    Check(validated.valid && !validated.updatesUntil.has_value(),
+          label + " is no window for ValidateLicense (got " + Shown(validated.updatesUntil) + ")");
+    Check(s.client->Login(kLicenseKey), label + ": Login succeeds");
+    Check(!s.client->GetUpdatesUntil().has_value(),
+          label + " is no window for the client (got " + Shown(s.client->GetUpdatesUntil()) + ")");
+  }
+
+  // A variable that happens to be called updatesUntil is not the license's
+  // window, also when it comes first in the payload.
+  s.Reply(signer.Respond(Payload("session.login.token", bound,
+                                 "\"licenseVariables\":{\"updatesUntil\":\"2031-01-01T00:00:00.000Z\"},")));
+  validated = s.client->ValidateLicense(kLicenseKey);
+  Check(validated.valid && !validated.updatesUntil.has_value(),
+        "update window: a variable of the same name is not the window (got " + Shown(validated.updatesUntil) + ")");
+  Check(s.client->Login(kLicenseKey), "update window: login with such a variable succeeds");
+  Check(!s.client->GetUpdatesUntil().has_value(), "update window: the client does not report the variable");
+
+  Check(s.failures->empty(), "update window: no onFailure");
+
+  s.Reply(signer.Respond(Payload("session.login.token", bound + window("\"2027-03-01T00:00:00.000Z\""))));
+  Check(s.client->Login(kLicenseKey), "update window: last login succeeds");
+  Check(s.client->GetUpdatesUntil().has_value(), "update window: present before logout");
+  s.client->Logout();
+  Check(!s.client->GetUpdatesUntil().has_value(), "update window: cleared by logout");
+}
 } // namespace
 
 int main() {
@@ -607,6 +682,7 @@ int main() {
   const Signer signer;
 
   TestVariablesSurviveCheckIns(signer);
+  TestUpdatesUntil(signer);
   TestResponseBinding(signer);
   TestSignedLifetime(signer);
   TestSelfBanThrows(signer);

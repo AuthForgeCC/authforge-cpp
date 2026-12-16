@@ -23,6 +23,14 @@ namespace authforge {
 // the private heartbeat entry point and read its state.
 struct OfflineVectorsTestAccess {
   static void StartHeartbeatOnce(AuthForgeClient &client) { client.StartHeartbeatOnce(); }
+  // What LoginFromFile does with a file it has verified.
+  static void ApplyOfflineLicense(AuthForgeClient &client, const OfflineLicense &license) {
+    client.ApplyOfflineLicense(license);
+  }
+  // The wall clock fixed at `wall` (Unix seconds).
+  static void FixWallClock(AuthForgeClient &client, long long wall) {
+    client.wallClock_ = [wall]() { return wall; };
+  }
   static bool HeartbeatStarted(const AuthForgeClient &client) {
     std::lock_guard<std::mutex> guard(client.lock_);
     return client.heartbeatStarted_;
@@ -66,7 +74,13 @@ struct Case {
   std::string expect;
   std::string payloadBase64;
   std::string signatureBase64;
+  /// The case has expectUpdatesUntil: the verified license must report this
+  /// update-window end; std::nullopt (JSON null) means it must report none.
+  bool hasExpectUpdatesUntil = false;
+  std::optional<std::string> expectUpdatesUntil;
 };
+
+std::string Shown(const std::optional<std::string> &value) { return value.has_value() ? *value : "none"; }
 
 const Case &Find(const std::vector<Case> &cases, const std::string &name) {
   for (const auto &c : cases) {
@@ -131,11 +145,20 @@ int main(int argc, char **argv) {
     c.expect = Str(node.Get("expect"));
     c.payloadBase64 = Str(node.Get("payloadBase64"));
     c.signatureBase64 = Str(node.Get("signatureBase64"));
+    if (const authforge::JsonNode *expected = node.Get("expectUpdatesUntil"); expected != nullptr) {
+      c.hasExpectUpdatesUntil = true;
+      if (expected->kind == authforge::JsonNode::Kind::String) {
+        c.expectUpdatesUntil = expected->stringValue;
+      } else {
+        Check(expected->kind == authforge::JsonNode::Kind::Null, c.name + ": expectUpdatesUntil is a string or null");
+      }
+    }
     cases.push_back(c);
   }
   const std::string wrongPublicKey = Str(root.Get("keys")->Get("wrongPublicKey"));
 
   // 1. Every vector case verifies to the expected result.
+  int updateWindowCases = 0;
   for (const auto &c : cases) {
     const auto now = authforge::ParseIso8601Ms(c.now);
     Check(now.has_value(), c.name + ": now parses");
@@ -146,6 +169,44 @@ int main(int argc, char **argv) {
       Check(result.license.payloadBase64 == c.payloadBase64, c.name + ": canonical payload string");
       Check(result.license.signatureBase64 == c.signatureBase64, c.name + ": canonical signature string");
     }
+    if (c.hasExpectUpdatesUntil) {
+      ++updateWindowCases;
+      Check(result.ok && result.license.updatesUntil == c.expectUpdatesUntil,
+            c.name + ": updatesUntil " + Shown(c.expectUpdatesUntil) + " (got " + Shown(result.license.updatesUntil) +
+                ")");
+    }
+  }
+  // So the check above ran for them.
+  Check(updateWindowCases == 5, "five cases with expectUpdatesUntil (got " + std::to_string(updateWindowCases) + ")");
+
+  // 1b. An offline session reports the file's update window, also one that
+  // has ended. LoginFromFile reads the real clock and these files expire, so
+  // the file is verified at the vector's time and applied as LoginFromFile
+  // applies it, with the client's clock at the same time.
+  for (const char *name : {"good_updates_until", "good_updates_until_ended", "good_updates_until_not_a_string",
+                           "good_updates_until_empty", "good_bound"}) {
+    const Case &c = Find(cases, name);
+    const std::string label = "offline session " + c.name;
+    Check(c.hasExpectUpdatesUntil, label + ": the case has expectUpdatesUntil");
+    const long long now = authforge::ParseIso8601Ms(c.now).value_or(1);
+    TestClient t(c, "", "", "");
+    authforge::OfflineVectorsTestAccess::FixWallClock(*t.client, now / 1000);
+    Check(!t.client->GetUpdatesUntil().has_value(), label + ": none before a login");
+    const auto verified = t.client->VerifyLicenseFile(c.file, now);
+    Check(verified.ok, label + ": verifies (got " + verified.error + ")");
+    // Verifying a file starts no session.
+    Check(!t.client->GetUpdatesUntil().has_value(), label + ": none after verifying only");
+    authforge::OfflineVectorsTestAccess::ApplyOfflineLicense(*t.client, verified.license);
+    Check(t.client->IsAuthenticated(), label + ": authenticated");
+    Check(t.client->GetUpdatesUntil() == c.expectUpdatesUntil,
+          label + ": GetUpdatesUntil() " + Shown(c.expectUpdatesUntil) + " (got " + Shown(t.client->GetUpdatesUntil()) +
+              ")");
+    const auto offline = t.client->GetOfflineLicense();
+    Check(offline.has_value() && offline->updatesUntil == c.expectUpdatesUntil,
+          label + ": GetOfflineLicense().updatesUntil " + Shown(c.expectUpdatesUntil));
+    Check(t.failures.empty(), label + ": no onFailure");
+    t.client->Logout();
+    Check(!t.client->GetUpdatesUntil().has_value(), label + ": none after logout");
   }
 
   // 2. Parser recovers the canonical signed string and headers.

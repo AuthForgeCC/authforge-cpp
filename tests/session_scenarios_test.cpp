@@ -441,7 +441,7 @@ private:
                           JsonString("scenario-request-" + std::to_string(n)) + ",\"hwid\":" +
                           JsonString(requestHwid) + ",\"licenseKey\":" + JsonString(app_.licenseKey) +
                           ",\"licenseExpiresAt\":null,\"maxHwidSlots\":1,\"hwidCount\":1";
-    for (const char *variables : {"appVariables", "licenseVariables"}) {
+    for (const char *variables : {"updatesUntil", "appVariables", "licenseVariables"}) {
       if (const JsonNode *listed = entry.Get(variables); listed != nullptr) {
         payload += ",\"" + std::string(variables) + "\":" + listed->raw;
       }
@@ -630,6 +630,24 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
     if (const JsonNode *variables = expect.Get("licenseVariables"); variables != nullptr) {
       CheckVariables(label + ": licenseVariables", client->GetLicenseVariablesJson(), *variables);
     }
+    if (const JsonNode *window = expect.Get("updatesUntil"); window != nullptr) {
+      // null: the SDK reports no update window.
+      const std::optional<std::string> want =
+          window->kind == JsonNode::Kind::Null ? std::nullopt : std::optional<std::string>(window->stringValue);
+      const std::optional<std::string> got = client->GetUpdatesUntil();
+      Check(got == want, label + ": updatesUntil " + want.value_or("none") + " (got " + got.value_or("none") + ")");
+      std::optional<std::string> inSession;
+      if (const std::optional<std::string> session = client->GetSessionDataJson(); session.has_value()) {
+        const JsonNode data = authforge::JsonReader(*session).ParseDocument();
+        if (const JsonNode *member = data.Get("updatesUntil");
+            member != nullptr && member->kind == JsonNode::Kind::String) {
+          inSession = member->stringValue;
+        }
+      }
+      Check(inSession == want,
+            label + ": updatesUntil in the session data " + want.value_or("none") + " (got " +
+                inSession.value_or("none") + ")");
+    }
     if (const JsonNode *codes = expect.Get("failures"); codes != nullptr) {
       std::vector<std::string> want;
       for (const JsonNode &code : codes->array) {
@@ -691,7 +709,7 @@ int main(int argc, char **argv) {
       RunScenario(root, scenario, signer);
       ++count;
     }
-    Check(count == 4, "four scenarios (got " + std::to_string(count) + ")");
+    Check(count == 5, "five scenarios (got " + std::to_string(count) + ")");
     std::cout << "ran " << count << " session scenarios\n";
   } catch (const std::exception &exc) {
     std::cerr << "FAIL: exception: " << exc.what() << "\n";

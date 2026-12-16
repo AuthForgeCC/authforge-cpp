@@ -142,6 +142,7 @@ The old string-mode constructors still work and behave exactly as before, but th
 | `GetSessionDataJson()` | `std::optional<std::string>` | Payload JSON string |
 | `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON from the last `Login()` or renewal; kept across online check-ins |
 | `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON from the last `Login()` or renewal; kept across online check-ins |
+| `GetUpdatesUntil()` | `std::optional<std::string>` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `std::nullopt` when the license has none. The SDK decides nothing from it |
 
 ## Error codes the server can return
 
@@ -215,6 +216,24 @@ if (!(std::filesystem::exists(licensePath) && client.LoginFromFile(licensePath))
 - Transient: `file_write_failed` (could not write `path`), `unexpected_response`, `no_credits`, `rate_limited`, `invalid_key`, network errors, ...
 - On failure nothing is written, an existing file at `path` is untouched, and the client is not authenticated.
 - A refund or revoke disables the license online but **cannot reach files already issued**.
+
+### Update window (paid upgrades, a year of updates; only when asked)
+
+A license can carry `updatesUntil`, the date up to which the customer gets new versions. It is signed and reported; the SDK never refuses a license because of it. Gate on it only when the user asks for paid upgrades or an update window, and compare it with a build date the build writes into the app, never with the current time:
+
+```cpp
+// kBuildDate: an ISO 8601 string your build writes into the app
+// after Login(), LoginFromFile() or ActivateOffline()
+if (const std::optional<std::string> updatesUntil = client.GetUpdatesUntil()) {
+  const auto windowEnd = authforge::ParseIso8601Ms(*updatesUntil);
+  const auto built = authforge::ParseIso8601Ms(kBuildDate);
+  if (windowEnd && built && *built > *windowEnd) {
+    // this build is outside the customer's update window
+  }
+}
+```
+
+`std::nullopt` means the license has no window (do not treat it as ended). `ValidateLicense()` returns the same value as `updatesUntil` on a successful result.
 
 ### Failure handling
 
