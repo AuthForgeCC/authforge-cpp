@@ -7,6 +7,14 @@
 - `GetUpdatesUntil()`: the end of the license's update window (`updatesUntil`, ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file, or `std::nullopt` when the license has none. `ValidateLicense()` returns it as `updatesUntil` on a successful result, and `VerifyLicenseFile()` and `GetOfflineLicense()` report it as `OfflineLicense::updatesUntil` for an offline file. The SDK decides nothing from the date: a license whose window has ended logs in like any other. Needs no change in an app that does not use it.
 - The shared vectors cover it: four cases in `offline_license_vectors.json` and the `update_window` scenario in `session_scenario_vectors.json`.
 
+### Behaviour changes
+
+- **A `rate_limited` failure says which limit was hit.** The server now explains a rate limit in its answer (`limit`, `limitPerMinute`, `retryAfter`), and the SDK puts that into the failure's message: `what()` of the `authforge::AuthForgeError` that `onFailure` receives and that `SelfBan()` and `ActivateOffline()` throw, and `GetLastFailure()->message`, read for example `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds` instead of `rate_limited`. The code is unchanged: `code()`, `GetLastFailure()->code` and `ValidateLicenseResult::errorCode` are still exactly `rate_limited`, the failure is still transient, and the stderr warning still prints the code. An app that compared `what()` with `"rate_limited"` should compare `code()`. The text comes from the server's unsigned answer and is for display only: the SDK builds it from its own sentences and two numbers it checks, copies no text of the answer, decides nothing from it and does not wait for the time it names. The retries are unchanged (after 2 s, then 5 s, then the failure is reported). An older server, or an answer whose details are missing or not as expected, gives the bare `rate_limited` as before, and a 429 without an error code (the API gateway's own) is reported as before.
+
+### New
+
+- `ValidateLicenseResult::errorMessage`: what went wrong, in words, when `valid` is `false` (`what()` of the error). It is where `ValidateLicense()` shows the explanation of a `rate_limited` answer; `errorCode` stays the bare `rate_limited`. **ABI change**: the struct has a new last member, so rebuild everything that includes `authforge_sdk.h`.
+
 ## 3.0.1
 
 ### Package

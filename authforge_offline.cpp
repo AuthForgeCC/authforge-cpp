@@ -908,7 +908,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
             "unexpected_response: status=" + (status.exists ? status.value : std::string("<missing>")) +
                 " error=" + (error.exists ? error.value : std::string("<missing>")));
       }
-      throw AuthForgeError(ExtractServerError(response));
+      throw ServerFailure(response);
     }
 
     JsonValue file;

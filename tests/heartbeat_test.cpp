@@ -404,6 +404,301 @@ bool WaitUntil(Pred pred, std::chrono::milliseconds timeout) {
   return pred();
 }
 
+// The body of a rate_limited answer. Each argument is the JSON text of one of
+// the fields the server explains the limit with ("\"license\"", "20", "37");
+// an empty argument leaves the field out.
+std::string RateLimitBody(const std::string &limit, const std::string &perMinute, const std::string &retryAfter) {
+  return "{\"status\":\"failed\",\"error\":\"rate_limited\"" + (limit.empty() ? "" : ",\"limit\":" + limit) +
+         (perMinute.empty() ? "" : ",\"limitPerMinute\":" + perMinute) +
+         (retryAfter.empty() ? "" : ",\"retryAfter\":" + retryAfter) + "}";
+}
+
+// A rate limit that persists, as Login() and ValidateLicense() report it: the
+// message is `want`; the code, the class, the three attempts and the 2 s and
+// 5 s waits are those of the bare code.
+void ExpectRateLimitMessage(const std::string &label, const std::string &body, const std::string &want) {
+  Harness h;
+  h.Script({Http(429, body)});
+  Check(!h.client->Login("KEY-0000"), label + ": Login returns false");
+  const auto records = h.recorder->Records();
+  Check(records.size() == 1, label + ": onFailure called once (got " + std::to_string(records.size()) + ")");
+  if (!records.empty()) {
+    const Record &r = records.front();
+    Check(r.reason == "login_failed" && r.typed, label + ": login_failed with an AuthForgeError");
+    Check(r.code == "rate_limited", label + ": code() is rate_limited (got " + r.code + ")");
+    Check(r.transient, label + ": transient");
+    Check(r.what == want, label + ": what() (got " + r.what + ")");
+  }
+  const auto last = h.client->GetLastFailure();
+  Check(last.has_value() && last->reason == "login_failed" && last->code == "rate_limited" && last->message == want,
+        label + ": GetLastFailure() is login_failed / rate_limited with the message");
+  Check(h.server->Requests() == 3, label + ": three attempts (got " + std::to_string(h.server->Requests()) + ")");
+  Check(h.Sleeps() == std::vector<int>{2, 5}, label + ": waits 2 s, then 5 s (got " + Join(h.Sleeps()) + ")");
+  Check(!h.client->IsAuthenticated(), label + ": not authenticated");
+
+  Harness v;
+  v.Script({Http(429, body)});
+  const authforge::ValidateLicenseResult result = v.client->ValidateLicense("KEY-0000");
+  Check(!result.valid && result.errorCode == "rate_limited",
+        label + ": ValidateLicense errorCode is rate_limited (got " + result.errorCode + ")");
+  Check(result.errorMessage == want, label + ": ValidateLicense errorMessage (got " + result.errorMessage + ")");
+  Check(v.server->Requests() == 3 && v.Sleeps() == std::vector<int>{2, 5} && v.recorder->Records().empty(),
+        label + ": ValidateLicense makes three attempts, waits 2 s and 5 s, calls nothing");
+}
+
+// The server's explanation of a rate limit (limit, limitPerMinute, retryAfter)
+// reaches the developer as the failure's message and changes nothing else.
+void TestRateLimitExplanation(const Vector &validateSuccess) {
+  const std::string license20 = "rate_limited: this license was checked more than 20 times in the last minute";
+  const std::string retry37 = "rate_limited: retry in 37 seconds";
+  const std::string full = license20 + "; retry in 37 seconds";
+
+  // Each limit, with the retry part.
+  ExpectRateLimitMessage("explained license",
+                         "{\"status\":\"failed\",\"error\":\"rate_limited\",\"limit\":\"license\","
+                         "\"limitPerMinute\":20,\"retryAfter\":37}",
+                         "rate_limited: this license was checked more than 20 times in the last minute; retry in 37 "
+                         "seconds");
+  ExpectRateLimitMessage("explained seat, 1 second", RateLimitBody("\"seat\"", "20", "1"),
+                         "rate_limited: this device checked this license more than 20 times in the last minute; retry "
+                         "in 1 second");
+  ExpectRateLimitMessage("explained device", RateLimitBody("\"device\"", "6", "60"),
+                         "rate_limited: this device checked this license more than 6 times in the last minute; retry "
+                         "in 60 seconds");
+  ExpectRateLimitMessage("explained shared_license", RateLimitBody("\"shared_license\"", "300", "12"),
+                         "rate_limited: this license was checked more than 300 times in the last minute across all "
+                         "its devices; retry in 12 seconds");
+  ExpectRateLimitMessage("explained ip", RateLimitBody("\"ip\"", "30", "5"),
+                         "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 5 "
+                         "seconds");
+  ExpectRateLimitMessage("explained, smallest numbers", RateLimitBody("\"license\"", "1", "2"),
+                         "rate_limited: this license was checked more than 1 times in the last minute; retry in 2 "
+                         "seconds");
+  ExpectRateLimitMessage("explained, largest numbers", RateLimitBody("\"ip\"", "100000", "60"),
+                         "rate_limited: this IP address sent more than 100000 requests in the last minute; retry in "
+                         "60 seconds");
+
+  // The fields are found whatever their order and spacing. "limit" is not
+  // taken from "limitPerMinute" when that one comes first.
+  ExpectRateLimitMessage("limitPerMinute before limit",
+                         "{\"status\":\"failed\",\"error\":\"rate_limited\",\"limitPerMinute\":20,\"retryAfter\":37,"
+                         "\"limit\":\"license\"}",
+                         full);
+  ExpectRateLimitMessage("spaced body",
+                         "{ \"status\" : \"failed\", \"error\" : \"rate_limited\", \"limit\" : \"license\", "
+                         "\"limitPerMinute\" : 20, \"retryAfter\" : 37 }",
+                         full);
+
+  // An older server: the bare code, as before.
+  ExpectRateLimitMessage("bare", "{\"status\":\"failed\",\"error\":\"rate_limited\"}", "rate_limited");
+
+  // The limit part needs a known limit name and a whole limitPerMinute from 1
+  // to 100000, written as a JSON number.
+  ExpectRateLimitMessage("no retryAfter", RateLimitBody("\"license\"", "20", ""), license20);
+  for (const char *limit : {"\"galaxy\"", "\"License\"", "\" license\"", "\"license \"", "\"\"", "\"licence\"",
+                            "\"ip,license\"", "license", "true", "null", "20", "[\"license\"]", ""}) {
+    ExpectRateLimitMessage(std::string("limit ") + limit, RateLimitBody(limit, "20", "37"), retry37);
+  }
+  for (const char *perMinute : {"\"20\"", "20.5", "20.0", "0", "-20", "+20", "true", "null", "100001", "1000000",
+                                "99999999999999999999", "2e1", "020", "2 0", "0x14", "[20]", "{\"n\":20}", ""}) {
+    ExpectRateLimitMessage(std::string("limitPerMinute ") + perMinute, RateLimitBody("\"license\"", perMinute, "37"),
+                           retry37);
+  }
+
+  // The retry part needs a whole retryAfter from 1 to 60, written as a JSON
+  // number.
+  for (const char *retryAfter : {"0", "61", "3600", "\"37\"", "37.5", "37.0", "-37", "+37", "true", "null", "3e1",
+                                 "037", "3 7", "99999999999999999999", "[37]"}) {
+    ExpectRateLimitMessage(std::string("retryAfter ") + retryAfter, RateLimitBody("\"license\"", "20", retryAfter),
+                           license20);
+  }
+
+  // Neither part: the bare code.
+  ExpectRateLimitMessage("nothing usable", RateLimitBody("\"galaxy\"", "20", "0"), "rate_limited");
+  ExpectRateLimitMessage("limit alone", RateLimitBody("\"license\"", "", ""), "rate_limited");
+  ExpectRateLimitMessage("limitPerMinute alone", RateLimitBody("", "20", ""), "rate_limited");
+
+  // Text from the answer is never copied into the failure.
+  for (const std::string &hostile :
+       {RateLimitBody("\"<script>alert(1)</script>\"", "20", "37"),
+        RateLimitBody("\"license\"", "\"<script>alert(1)</script>\"", "37"),
+        std::string("{\"status\":\"failed\",\"error\":\"rate_limited\",\"limit\":\"license\","
+                    "\"limitPerMinute\":20<script>alert(1)</script>,\"retryAfter\":37}")}) {
+    ExpectRateLimitMessage("hostile text", hostile, retry37);
+    Harness h;
+    Access::ClearOnFailure(*h.client);
+    h.Script({Http(429, hostile)});
+    Check(!h.client->Login("KEY-0000"), "hostile text: Login returns false");
+    const auto last = h.client->GetLastFailure();
+    const authforge::ValidateLicenseResult result = h.client->ValidateLicense("KEY-0000");
+    const std::string shown = (last.has_value() ? last->reason + last->code + last->message : std::string()) +
+                              result.errorCode + result.errorMessage;
+    Check(last.has_value() && shown.find("script") == std::string::npos && shown.find('<') == std::string::npos,
+          "hostile text: nothing of it in the failure (got " + shown + ")");
+  }
+  {
+    Harness h;
+    h.Script({Http(429, RateLimitBody("\"license\"", "20", "37<script>"))});
+    Check(!h.client->Login("KEY-0000"), "hostile retryAfter: Login returns false");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "rate_limited" && records[0].what == license20,
+          "hostile retryAfter: left out");
+  }
+
+  // Only a rate_limited answer is explained: another code that carries the
+  // fields is reported as before.
+  const std::string fields = ",\"limit\":\"license\",\"limitPerMinute\":20,\"retryAfter\":37}";
+  {
+    Harness h;
+    h.Script({Http(429, "{\"status\":\"failed\",\"error\":\"no_credits\"" + fields)});
+    Check(!h.client->Login("KEY-0000"), "no_credits with the fields: Login returns false");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "no_credits" && records[0].what == "no_credits",
+          "no_credits with the fields: what() == code");
+    Check(h.server->Requests() == 1 && h.Sleeps().empty(), "no_credits with the fields: not retried");
+    const authforge::ValidateLicenseResult result = h.client->ValidateLicense("KEY-0000");
+    Check(result.errorCode == "no_credits" && result.errorMessage == "no_credits",
+          "no_credits with the fields: ValidateLicense reports the code");
+  }
+
+  // The API gateway's own 429 has no error code. It is retried like a rate
+  // limit and reported as before: unknown_error from Login, ValidateLicense
+  // and SelfBan, unexpected_response from a check-in. The fields are not
+  // read from it.
+  for (const std::string &body : {std::string("{\"message\":\"Too Many Requests\"}"),
+                                  "{\"message\":\"Too Many Requests\"" + fields}) {
+    Harness h;
+    h.Script({Http(429, body)});
+    Check(!h.client->Login("KEY-0000"), "gateway 429: Login returns false");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].reason == "login_failed" && records[0].code == "unknown_error" &&
+              records[0].what == "unknown_error" && records[0].transient,
+          "gateway 429: login_failed / unknown_error, what() == code");
+    Check(h.server->Requests() == 3 && h.Sleeps() == std::vector<int>{2, 5},
+          "gateway 429: three attempts, waits 2 s and 5 s");
+
+    Harness v;
+    v.Script({Http(429, body)});
+    const authforge::ValidateLicenseResult result = v.client->ValidateLicense("KEY-0000");
+    Check(!result.valid && result.errorCode == "unknown_error" && result.errorMessage == "unknown_error",
+          "gateway 429: ValidateLicense unknown_error (got " + result.errorCode + ")");
+
+    Harness b;
+    b.Script({Http(429, body)});
+    std::string code;
+    std::string what;
+    try {
+      b.client->SelfBan("KEY-0000");
+    } catch (const AuthForgeError &error) {
+      code = error.code();
+      what = error.what();
+    }
+    Check(code == "unknown_error" && what == "unknown_error", "gateway 429: SelfBan throws unknown_error (got " + code + ")");
+    Check(b.server->Requests() == 3 && b.Sleeps() == std::vector<int>{2, 5}, "gateway 429: SelfBan retried the same way");
+
+    ExpectTick("gateway 429 check-in", {Http(429, body)}, {"unexpected_response", false, 3, {2, 5}, "unexpected_response"});
+  }
+
+  // The retries are not timed by retryAfter, and the message comes from the
+  // answer to the last attempt.
+  {
+    Harness h;
+    h.Script({Http(429, RateLimitBody("\"license\"", "20", "60")), Http(429, RateLimitBody("\"ip\"", "30", "45")),
+              Http(429, RateLimitBody("\"device\"", "6", "59"))});
+    Check(!h.client->Login("KEY-0000"), "last attempt: Login returns false");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "rate_limited" &&
+              records[0].what == "rate_limited: this device checked this license more than 6 times in the last "
+                                 "minute; retry in 59 seconds",
+          "last attempt: the message is the third answer's");
+    Check(h.server->Requests() == 3 && h.Sleeps() == std::vector<int>{2, 5},
+          "last attempt: waits 2 s, then 5 s, whatever retryAfter says (got " + Join(h.Sleeps()) + ")");
+
+    Harness s;
+    Access::SetNonce(*s.client, "nonce-validate-001");
+    s.Script({Http(429, RateLimitBody("\"license\"", "20", "60")), Signed(validateSuccess)});
+    Check(s.client->Login("KEY-0000") && s.recorder->Records().empty() && !s.client->GetLastFailure().has_value(),
+          "rate limit, then success: Login succeeds and reports nothing");
+    Check(s.Sleeps() == std::vector<int>{2}, "rate limit, then success: one 2 s wait (got " + Join(s.Sleeps()) + ")");
+  }
+
+  // A check-in, with and without onFailure: transient, the session is kept,
+  // and the stderr line prints the code.
+  const std::string checkIn = "rate_limited: this device checked this license more than 6 times in the last minute; "
+                              "retry in 41 seconds";
+  {
+    Harness h;
+    h.Script({Http(429, RateLimitBody("\"device\"", "6", "41"))});
+    h.Seed();
+    Check(Access::Tick(*h.client), "explained check-in: tick keeps running");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].reason == "heartbeat_failed" && records[0].typed &&
+              records[0].code == "rate_limited" && records[0].transient && records[0].what == checkIn,
+          "explained check-in: heartbeat_failed / rate_limited, transient, with the message");
+    Check(h.client->IsAuthenticated(), "explained check-in: session kept");
+    Check(h.server->Requests() == 3 && h.Sleeps() == std::vector<int>{2, 5},
+          "explained check-in: three attempts, waits 2 s and 5 s");
+
+    Harness n;
+    Access::ClearOnFailure(*n.client);
+    n.Script({Http(429, RateLimitBody("\"device\"", "6", "41"))});
+    n.Seed();
+    std::ostringstream captured;
+    std::streambuf *previous = std::cerr.rdbuf(captured.rdbuf());
+    const bool keepRunning = Access::Tick(*n.client);
+    std::cerr.rdbuf(previous);
+    Check(keepRunning && n.client->IsAuthenticated(), "explained check-in, no callback: session kept");
+    Check(captured.str() == "AuthForge: background check failed (rate_limited); retrying next interval\n",
+          "explained check-in, no callback: stderr prints the code (got \"" + captured.str() + "\")");
+    const auto last = n.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "heartbeat_failed" && last->code == "rate_limited" &&
+              last->message == checkIn,
+          "explained check-in, no callback: GetLastFailure() has the code and the message");
+  }
+
+  // A renewal.
+  {
+    Harness h(authforge::OnlineHeartbeat::On, true);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.Script({Failed(401, "session_expired"), Http(429, RateLimitBody("\"ip\"", "30", "9"))});
+    Check(Access::Tick(*h.client), "explained renewal: tick keeps running");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].reason == "heartbeat_failed" && records[0].code == "rate_limited" &&
+              records[0].transient &&
+              records[0].what == "rate_limited: this IP address sent more than 30 requests in the last minute; retry "
+                                 "in 9 seconds",
+          "explained renewal: heartbeat_failed / rate_limited, transient, with the message");
+    Check(h.server->Paths() ==
+              std::vector<std::string>{"/auth/heartbeat", "/auth/renew", "/auth/renew", "/auth/renew"},
+          "explained renewal: one check-in, three renewal attempts");
+    Check(h.Sleeps() == std::vector<int>{2, 5} && h.client->IsAuthenticated(),
+          "explained renewal: waits 2 s and 5 s, session kept");
+  }
+
+  // SelfBan throws it.
+  for (const bool explained : {true, false}) {
+    const std::string label = explained ? "explained selfban" : "bare selfban";
+    Harness h;
+    h.Script({Http(429, explained ? RateLimitBody("\"license\"", "20", "37") : RateLimitBody("", "", ""))});
+    std::string code;
+    std::string what;
+    bool transient = false;
+    try {
+      h.client->SelfBan("KEY-0000");
+    } catch (const AuthForgeError &error) {
+      code = error.code();
+      what = error.what();
+      transient = error.isTransient();
+    }
+    Check(code == "rate_limited" && transient, label + ": AuthForgeError(rate_limited), transient (got " + code + ")");
+    Check(what == (explained ? full : std::string("rate_limited")), label + ": what() (got " + what + ")");
+    Check(h.server->Requests() == 3 && h.Sleeps() == std::vector<int>{2, 5},
+          label + ": three attempts, waits 2 s and 5 s");
+    Check(h.recorder->Records().empty() && !h.client->GetLastFailure().has_value(), label + ": onFailure not called");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1110,6 +1405,9 @@ int main(int argc, char **argv) {
                                              std::to_string(c.ttlSeconds) + " (got \"" + captured.str() + "\")");
     }
   }
+
+  // 18. A rate_limited answer that says which limit was hit.
+  TestRateLimitExplanation(validateSuccess);
 
   if (g_failures != 0) {
     std::cerr << g_failures << " check(s) failed\n";

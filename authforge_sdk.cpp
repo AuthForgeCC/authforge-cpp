@@ -562,6 +562,26 @@ bool IsErrorCodeToken(const std::string &code) {
   });
 }
 
+// The number `text` writes when it is a whole number from `min` to `max` in
+// plain decimal digits: 1 to 6 of them, no leading zero, and nothing else (no
+// sign, fraction, exponent or space). std::nullopt for anything else.
+std::optional<int> WholeNumberInRange(const std::string &text, int min, int max) {
+  if (text.empty() || text.size() > 6 || text.front() == '0') {
+    return std::nullopt;
+  }
+  int number = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    number = number * 10 + (c - '0');
+  }
+  if (number < min || number > max) {
+    return std::nullopt;
+  }
+  return number;
+}
+
 constexpr std::array<int, 2> kRateLimitRetryDelays = {2, 5};
 constexpr int kNetworkRetryDelay = 2;
 
@@ -930,12 +950,14 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
   if (licenseKey.empty()) {
     result.valid = false;
     result.errorCode = "missing_license_key";
+    result.errorMessage = result.errorCode;
     return result;
   }
   if (appSecret_.empty()) {
     result.valid = false;
     result.errorCode =
         "app_secret is required for online APIs; omit it only when using LoginFromFile";
+    result.errorMessage = result.errorCode;
     return result;
   }
 
@@ -948,18 +970,23 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
     ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Validate, false, &result);
     return result;
   } catch (const AuthForgeError &exc) {
-    // A response bound to another device or license explains itself in the
-    // message; errorCode stays the bare code so callers can match on it.
+    // A response bound to another device or license, and a rate limit the
+    // server explained, say more in the message; errorCode stays the bare
+    // code so callers can match on it.
     result.valid = false;
-    result.errorCode = exc.code() == "signature_mismatch" ? exc.code() : std::string(exc.what());
+    const bool bareCode = exc.code() == "signature_mismatch" || exc.code() == "rate_limited";
+    result.errorCode = bareCode ? exc.code() : std::string(exc.what());
+    result.errorMessage = exc.what();
     return result;
   } catch (const std::exception &exc) {
     result.valid = false;
     result.errorCode = exc.what();
+    result.errorMessage = result.errorCode;
     return result;
   } catch (...) {
     result.valid = false;
     result.errorCode = "unknown_error";
+    result.errorMessage = result.errorCode;
     return result;
   }
 }
@@ -1031,7 +1058,7 @@ bool AuthForgeClient::SelfBan(
   JsonValue status;
   ExtractJsonValue(response, "status", status);
   if (!IsSuccessStatus(status)) {
-    throw AuthForgeError(ExtractServerError(response));
+    throw ServerFailure(response);
   }
   return true;
 }
@@ -1368,7 +1395,7 @@ void AuthForgeClient::ApplySignedResponse(
   JsonValue status;
   ExtractJsonValue(responseJson, "status", status);
   if (!IsSuccessStatus(status)) {
-    throw AuthForgeError(ExtractServerError(responseJson));
+    throw ServerFailure(responseJson);
   }
 
   const std::optional<std::string> rawPayloadOpt = ExtractJsonString(responseJson, "payload");
@@ -1704,6 +1731,58 @@ std::string AuthForgeClient::ExtractServerError(const std::string &responseJson)
   }
 
   return "unknown_error";
+}
+
+AuthForgeError AuthForgeClient::ServerFailure(const std::string &responseJson) const {
+  const std::string code = ExtractServerError(responseJson);
+  if (code == "rate_limited") {
+    return AuthForgeError(code, RateLimitMessage(responseJson));
+  }
+  return AuthForgeError(code);
+}
+
+// `limit`, `limitPerMinute` and `retryAfter` of a rate_limited answer are not
+// signed: anyone on the network path can write them. They only choose the
+// words below. Nothing is decided from them, nothing waits on retryAfter (the
+// retries in PostJson stay as they are), and no text of the answer is copied:
+// the message is these fixed sentences and two numbers checked to be plain
+// whole numbers in range. Fields that are missing or not exactly as expected
+// leave their part out; with neither part the message is the bare code, as
+// for a server that sends none of them.
+std::string AuthForgeClient::RateLimitMessage(const std::string &responseJson) {
+  std::string limitPart;
+  JsonValue limit;
+  JsonValue perMinute;
+  ExtractJsonValue(responseJson, "limit", limit);
+  ExtractJsonValue(responseJson, "limitPerMinute", perMinute);
+  if (limit.exists && limit.isString && perMinute.exists && !perMinute.isString) {
+    if (const std::optional<int> allowed = WholeNumberInRange(perMinute.value, 1, 100000); allowed.has_value()) {
+      const std::string count = std::to_string(*allowed);
+      if (limit.value == "license") {
+        limitPart = "this license was checked more than " + count + " times in the last minute";
+      } else if (limit.value == "seat" || limit.value == "device") {
+        limitPart = "this device checked this license more than " + count + " times in the last minute";
+      } else if (limit.value == "shared_license") {
+        limitPart = "this license was checked more than " + count + " times in the last minute across all its devices";
+      } else if (limit.value == "ip") {
+        limitPart = "this IP address sent more than " + count + " requests in the last minute";
+      }
+    }
+  }
+
+  std::string retryPart;
+  JsonValue retryAfter;
+  ExtractJsonValue(responseJson, "retryAfter", retryAfter);
+  if (retryAfter.exists && !retryAfter.isString) {
+    if (const std::optional<int> seconds = WholeNumberInRange(retryAfter.value, 1, 60); seconds.has_value()) {
+      retryPart = *seconds == 1 ? "retry in 1 second" : "retry in " + std::to_string(*seconds) + " seconds";
+    }
+  }
+
+  if (limitPart.empty() && retryPart.empty()) {
+    return "rate_limited";
+  }
+  return "rate_limited: " + limitPart + (limitPart.empty() || retryPart.empty() ? "" : "; ") + retryPart;
 }
 
 void AuthForgeClient::RecordFailure(const std::string &reason, const std::exception *exc) noexcept {

@@ -36,7 +36,11 @@ namespace authforge {
 bool IsTransientErrorCode(const std::string &code);
 
 /// Error thrown by the online APIs and passed to onFailure. For server codes
-/// what() equals code().
+/// what() equals code(), except for a rate_limited answer in which the server
+/// names the limit: what() is then a sentence for the developer, such as
+/// "rate_limited: this license was checked more than 20 times in the last
+/// minute; retry in 37 seconds", and code() is still "rate_limited". Match on
+/// code(), never on what().
 class AuthForgeError : public std::runtime_error {
 public:
   explicit AuthForgeError(const std::string &code) : std::runtime_error(code), code_(code) {}
@@ -63,7 +67,8 @@ struct AuthForgeFailure {
   /// or the SDK's own (network_error, session_expired, signature_mismatch,
   /// bad_signature, ...).
   std::string code;
-  /// what() of the error (for server codes, the code itself).
+  /// what() of the error (for server codes, the code itself; for a
+  /// rate_limited answer that names the limit, the sentence that says so).
   std::string message;
 };
 
@@ -87,6 +92,13 @@ struct ValidateLicenseResult {
   std::optional<int> maxHwidSlots;
   std::optional<int> hwidCount;
   std::optional<std::string> licenseLabel;
+  /// What went wrong, in words, when `valid` is false: what() of the error.
+  /// The same text as `errorCode` except where the error says more than its
+  /// code: a rate_limited answer that names the limit ("rate_limited: this
+  /// license was checked more than 20 times in the last minute; retry in 37
+  /// seconds") and a signature_mismatch for another device or license. Show
+  /// it; match on `errorCode`. Empty when `valid` is true.
+  std::string errorMessage;
 };
 
 /// Opt-in policy for online check-ins after a successful activation.
@@ -593,6 +605,13 @@ private:
   std::string PostJson(const std::string &path, const std::string &bodyJson, std::string *usedNonce = nullptr) const;
   static HttpResponse CurlPost(const std::string &url, const std::string &body, long timeoutSeconds);
   std::string ExtractServerError(const std::string &responseJson) const;
+  /// The error a failed answer becomes: ExtractServerError's code, with
+  /// RateLimitMessage's text as what() when that code is rate_limited.
+  AuthForgeError ServerFailure(const std::string &responseJson) const;
+  /// what() for a rate_limited answer: which limit was hit and when its
+  /// minute ends, as far as the answer says so in the expected form, else the
+  /// bare "rate_limited". For display only.
+  static std::string RateLimitMessage(const std::string &responseJson);
   /// Records the failure for GetLastFailure().
   void RecordFailure(const std::string &reason, const std::exception *exc) noexcept;
   /// Records the failure and hands it to onFailure. With SetExitOnFailure

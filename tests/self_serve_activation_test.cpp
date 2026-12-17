@@ -527,6 +527,54 @@ int main(int argc, char **argv) {
     Check(code == "unexpected_response" && transient, "JSON body without status: unexpected_response (got " + code + ")");
   }
 
+  // 7b. A rate_limited answer that says which limit was hit: the message says
+  // so, and the code, the class and the retries stay those of the bare code
+  // (the error_rate_limited vector). The API gateway's own 429, which has no
+  // error code, stays unexpected_response.
+  {
+    struct RateLimitCase {
+      std::string label;
+      std::string body;
+      std::string code;
+      std::string what;
+    };
+    const std::vector<RateLimitCase> rateLimitCases = {
+        {"explained rate limit",
+         "{\"status\":\"failed\",\"error\":\"rate_limited\",\"limit\":\"ip\",\"limitPerMinute\":30,\"retryAfter\":60}",
+         "rate_limited",
+         "rate_limited: this IP address sent more than 30 requests in the last minute; retry in 60 seconds"},
+        {"rate limit with unusable fields",
+         "{\"status\":\"failed\",\"error\":\"rate_limited\",\"limit\":\"galaxy\",\"limitPerMinute\":\"30\","
+         "\"retryAfter\":61}",
+         "rate_limited", "rate_limited"},
+        {"gateway 429", "{\"message\":\"Too Many Requests\"}", "unexpected_response",
+         "unexpected_response: status=<missing> error=<missing>"},
+    };
+    for (const RateLimitCase &c : rateLimitCases) {
+      Harness h(config, config.appSecret, config.hwid);
+      h.script->push_back(Http(429, c.body));
+      const fs::path target = tempRoot / "rate-limit" / "license.authforge";
+      std::string code;
+      std::string what;
+      bool transient = false;
+      try {
+        h.client->ActivateOffline(config.licenseKey, target.string());
+      } catch (const AuthForgeError &exc) {
+        code = exc.code();
+        what = exc.what();
+        transient = exc.isTransient();
+      } catch (...) {
+        code = "other";
+      }
+      Check(code == c.code && transient, c.label + ": " + c.code + ", transient (got " + code + ")");
+      Check(what == c.what, c.label + ": what() (got " + what + ")");
+      Check(h.requests->size() == 3 && *h.sleeps == std::vector<int>({2, 5}),
+            c.label + ": three attempts, waits 2 s and 5 s");
+      Check(!fs::exists(target) && !h.client->IsAuthenticated(), c.label + ": nothing written, not authenticated");
+      Check(h.failures->empty() && h.exits->empty(), c.label + ": no onFailure, no exit");
+    }
+  }
+
   // 8. The activation request carries exactly the HWID Login sends, both with
   // the HWID override and with the computed machine fingerprint.
   for (const bool useOverride : {true, false}) {
