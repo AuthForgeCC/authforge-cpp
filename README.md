@@ -48,7 +48,7 @@ Add `authforge_sdk.h`, `authforge_sdk.cpp` and `authforge_offline.cpp` to your p
 int main() {
     authforge::AuthForgeClient client(
         "YOUR_APP_ID",           // from your AuthForge dashboard
-        "YOUR_APP_SECRET",       // from your AuthForge dashboard
+        "YOUR_APP_SECRET",       // pass "" if your app does not require the app secret
         "YOUR_PUBLIC_KEY"        // base64 Ed25519 public key from dashboard
     );
     // Default policy: activate online once, then run through the grace
@@ -112,11 +112,11 @@ target_link_libraries(yourapp PRIVATE AuthForge::authforge_sdk)
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `appId` | string | required | Your application ID from the AuthForge dashboard |
-| `appSecret` | string | required for online APIs; `""` for `LoginFromFile` only | Your application secret from the AuthForge dashboard. Do not ship it in air-gapped binaries. |
+| `appSecret` | string | `""` for none | Optional. Needed only while your app requires its app secret; see [Without the app secret](#without-the-app-secret). Pass `""` for an app that does not require it, and for `LoginFromFile`-only builds. |
 | `publicKey` | `std::string` / `std::vector<std::string>` | required | App Ed25519 public key(s) (base64) from dashboard. The single-string overload accepts a comma-separated trust list; the `std::vector<std::string>` overload takes a rotation set. The SDK trusts a signature matching **any** key (see [Key rotation](#key-rotation)). |
 | `onlineHeartbeat` | `authforge::OnlineHeartbeat` | `OnlineHeartbeat::Off` | `Off` (default): run through the grace period on the signed session, no network after activation. `On`: enable online check-ins via `/auth/heartbeat` (see below). |
 | `heartbeatInterval` | int | `900` | Seconds between background checks (minimum `10`; default 15 min). With online check-ins enabled, this is the check-in cadence. An interval of at least half the session TTL writes `AuthForge: heartbeatInterval <n>s is at least half the session TTL <ttl>s; sessions may lapse between background checks` to stderr at construction. |
-| `apiBaseUrl` | string | `https://auth.authforge.cc` | API endpoint. Must be `https://`; `http://` is accepted only for `127.0.0.1`, `::1` or `localhost` (a test server or a local proxy). Any other `http://` URL throws `std::invalid_argument`, because the app secret and license key would cross the network in clear text. |
+| `apiBaseUrl` | string | `https://auth.authforge.cc` | API endpoint. Must be `https://`; `http://` is accepted only for `127.0.0.1`, `::1` or `localhost` (a test server or a local proxy). Any other `http://` URL throws `std::invalid_argument`, because the license key (and the app secret, when the client has one) would cross the network in clear text. |
 | `onFailure` | std::function | `nullptr` | Callback `(const string&, const exception*)` for `Login` and background check failures. Optional: nothing exits the process either way (see [Failure Handling](#failure-handling)). |
 | `requestTimeout` | int | `15` | HTTP request timeout in seconds; the connection itself must open within the smaller of this and 10 s |
 | `ttlSeconds` | int | `0` (server default: 86400) | Requested grace period duration in seconds (the session token lifetime). `0` means "server default" (24h). Server clamps to `[3600, 604800]` (1h to 7d); preserved across heartbeat refreshes. |
@@ -181,9 +181,9 @@ A desktop app with online check-ins running 6h/day at a 15-minute interval burns
 |---|---|---|
 | `Login(const std::string&)` | `bool` | Activates the key online and stores the signed session (`sessionToken`, `expiresIn`, `appVariables`, `licenseVariables`). `false` on failure: `GetLastFailure()` (or `onFailure`) says why |
 | `ValidateLicense(const std::string&)` | `ValidateLicenseResult` | Same `/auth/validate` + signatures as `Login`; does not persist session or start background checks; **never** calls `onFailure` or `std::exit`; inspect `valid` / `errorCode`, and show `errorMessage` |
-| `SelfBan(licenseKey = "", sessionToken = "", revokeLicense = true, blacklistHwid = true, blacklistIp = false)` | `bool` | Requests `/auth/selfban` to blacklist the HWID (and the IP when `blacklistIp` is `true`) and optionally revoke (session-authenticated only). Returns `true`; throws `authforge::AuthForgeError` when refused or unreachable and `std::invalid_argument` before any request (`offline_session`, `missing_license_key`, no app secret); never calls `onFailure` |
+| `SelfBan(licenseKey = "", sessionToken = "", revokeLicense = true, blacklistHwid = true, blacklistIp = false)` | `bool` | Requests `/auth/selfban` to blacklist the HWID (and the IP when `blacklistIp` is `true`) and optionally revoke (session-authenticated only). Returns `true`; throws `authforge::AuthForgeError` when refused or unreachable and `std::invalid_argument` before any request (`offline_session`, `missing_license_key`); never calls `onFailure` |
 | `LoginFromFile(const std::string&)` | `bool` | Authorizes from an offline `.authforge` file (path or text) with no network; never starts background checks; failures go to `onFailure("offline_login_failed", …)` and `GetLastFailure()`; never exits |
-| `ActivateOffline(const std::string& licenseKey, const std::string& path = "")` | `OfflineActivationResult` | Self-serve offline activation: one call to `/auth/offline/activate`, verifies the returned `.authforge` file, writes it atomically to `path` (when given) and starts an offline session as `LoginFromFile` does. Needs the app secret. Throws `authforge::AuthForgeError` on failure; never calls `onFailure` or `std::exit` |
+| `ActivateOffline(const std::string& licenseKey, const std::string& path = "")` | `OfflineActivationResult` | Self-serve offline activation: one call to `/auth/offline/activate`, verifies the returned `.authforge` file, writes it atomically to `path` (when given) and starts an offline session as `LoginFromFile` does. Throws `authforge::AuthForgeError` on failure; never calls `onFailure` or `std::exit` |
 | `VerifyLicenseFile(const std::string&, long long nowEpochMs = 0)` | `VerifyLicenseFileResult` | Verifies a `.authforge` file with this client's app id / keys / HWID without changing state |
 | `GetOfflineLicense()` | `std::optional<OfflineLicense>` | Metadata of the offline file in use (`jti`, `expiresAt`, `hwidPolicy`, …) |
 | `GetSessionKind()` | `SessionKind` | `SessionKind::Online`, `SessionKind::Offline`, or `SessionKind::None` when logged out |
@@ -205,7 +205,7 @@ A desktop app with online check-ins running 6h/day at a 15-minute interval burns
 
 ## Session renewal and the clocks
 
-Session renewal is on by default; `client.SetAutoRenew(false)` before `Login()` turns it off. A session is renewed when it has run out or when a check-in is answered `session_expired`: `POST /auth/renew` sends the app id and secret, the license key, the HWID, a fresh nonce (and `ttlSeconds` when set), and the answer is checked like a login answer (signature, nonce, the HWID and license key signed into it, lifetime). It replaces the session token, the expiry and both variable maps (a map the answer does not carry becomes none). A renewal costs 1 credit, like a login. The server never takes a seat for a renewal: a device whose seat was reset, or that no longer holds one, loses its session with `hwid_mismatch` at renewal, as a check-in would end it, and only a new `Login()` takes a free seat again. A definitive answer (`revoked`, `expired`, `hwid_mismatch`, ...) ends the session and is reported. A transient one keeps the session while its lifetime lasts (online check-ins report it as `heartbeat_failed`; the default mode tries again at the next interval without reporting it) and ends it with `session_expired` once the lifetime is over.
+Session renewal is on by default; `client.SetAutoRenew(false)` before `Login()` turns it off. A session is renewed when it has run out or when a check-in is answered `session_expired`: `POST /auth/renew` sends the app id, the license key, the HWID and a fresh nonce (and the app secret when the client has one, and `ttlSeconds` when set), and the answer is checked like a login answer (signature, nonce, the HWID and license key signed into it, lifetime). It replaces the session token, the expiry and both variable maps (a map the answer does not carry becomes none). A renewal costs 1 credit, like a login. The server never takes a seat for a renewal: a device whose seat was reset, or that no longer holds one, loses its session with `hwid_mismatch` at renewal, as a check-in would end it, and only a new `Login()` takes a free seat again. A definitive answer (`revoked`, `expired`, `hwid_mismatch`, ...) ends the session and is reported. A transient one keeps the session while its lifetime lasts (online check-ins report it as `heartbeat_failed`; the default mode tries again at the next interval without reporting it) and ends it with `session_expired` once the lifetime is over.
 
 A session's lifetime is its signed expiry (lowered to a signed `licenseExpiresAt`) minus its signed timestamp, counted from the moment the answer arrived on two local clocks: a monotonic clock and the wall clock, whichever has advanced more. Setting the clock back does not extend a session, and time the machine spends asleep counts. A login, check-in or renewal answer with no lifetime left is refused with `session_expired`. `IsAuthenticated()` applies the rule when called, so it turns `false` as soon as the lifetime is over, before the next background check renews the session.
 
@@ -247,11 +247,30 @@ Since 2.0 (HWID v2) every AuthForge SDK reports the same HWID for the same app i
 
 File format (version 1): PEM-style armor with informational headers, a base64 JSON payload (`v`, `appId`, `licenseKey`, `jti`, `kid`, `issuedAt`, `expiresAt`, `hwid` policy, optional label/variable snapshots) and a detached Ed25519 signature over the UTF-8 bytes of the base64 payload string - the same contract as `/auth/validate`. See `offline_license_vectors.json` for conformance vectors and `tests/offline_vectors_test.cpp` (build with `-DAUTHFORGE_BUILD_TESTS=ON`, run with `ctest`).
 
+## Without the app secret
+
+Each app has a setting in the AuthForge dashboard, under the app's Settings, General, "App secret requirement":
+
+- **The app requires its app secret** (every app until its owner changes the setting): pass `appSecret`. A request without it is answered `app_secret_required`.
+- **The app does not require it**: pass `""` as `appSecret`. The client then sends no secret on `Login()`, `ValidateLicense()`, a renewal, `SelfBan()` and `ActivateOffline()`, and the build contains nothing secret: the app ID and the public key are not secrets. The server admits a request once its license key is found to be one of the app's, and the SDK checks every answer with the public key as before.
+
+```cpp
+authforge::AuthForgeClient client(
+    "YOUR_APP_ID",
+    "",                // no app secret
+    "YOUR_PUBLIC_KEY"
+);
+```
+
+A client that has an app secret sends it exactly as before, whatever the app's setting, so existing code needs no change.
+
+`app_secret_required` is a definitive failure: retrying cannot help until the client is given the secret or the setting is changed. Its message says so: `app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`. The message is `what()` of the `authforge::AuthForgeError` (the one `onFailure` receives and the one `SelfBan()` and `ActivateOffline()` throw) `GetLastFailure()->message` and `ValidateLicenseResult::errorMessage`. The code (`code()`, `GetLastFailure()->code`, `ValidateLicenseResult::errorCode`) is exactly `app_secret_required`. An AuthForge backend from before this setting answers a request without the secret `bad_request`.
+
 ## Self-serve offline activation
 
 A separate mode for apps sold as a one-time purchase: the end user types the license key once, the app makes **one online call**, and from then on runs from a lifetime `.authforge` file with no network calls. The operator enables it per app (`offlineSelfServe`), and it only works for perpetual, seat-limited licenses.
 
-- **Needs the App Secret**, unlike air-gapped builds (which still pass `""` and use operator-minted files).
+- **It is an online call.** It sends the app secret when the client has one; an app that requires its app secret refuses the call without it (`app_secret_required`, see [Without the app secret](#without-the-app-secret)). Air-gapped builds never need the secret.
 - **2 credits per new machine**, charged to the app owner. The same machine activating again (reinstall, deleted file) gets the identical file back for **free**.
 - A license can produce files for at most `maxHwidSlots` machines, ever. HWID resets do not free those slots; the vendor can release a machine from the dashboard.
 - **A refund, chargeback or revoke cannot reach files already issued.** The license is revoked online, but a lifetime file keeps working.
@@ -259,6 +278,7 @@ A separate mode for apps sold as a one-time purchase: the end user types the lic
 ```cpp
 const std::string licensePath = "license.authforge";
 
+// Pass "" instead of the app secret if your app does not require it.
 authforge::AuthForgeClient client("YOUR_APP_ID", "YOUR_APP_SECRET", "YOUR_PUBLIC_KEY",
                                   authforge::OnlineHeartbeat::Off, 900,
                                   authforge::AuthForgeClient::kDefaultApiBaseUrl,
@@ -286,9 +306,9 @@ if (!(std::filesystem::exists(licensePath) && client.LoginFromFile(licensePath))
 // Authenticated: GetSessionKind() == SessionKind::Offline, variables available, no background checks.
 ```
 
-`ActivateOffline(licenseKey, path = "")` returns an `OfflineActivationResult` (`file`, `fileName`, `jti`, `replay`); `replay` is `true` when the server returned this machine's existing file without charging. The SDK sends the same HWID and nonce generator as `Login()`, uses the same retry policy, and verifies the returned file (signature against your public key(s), app id, this machine's HWID) **before** writing anything. With a non-empty `path` the file is written byte-for-byte through a temp file in the same directory and an atomic replace, creating parent directories; with an empty `path` nothing is written and `result.file` holds the text.
+`ActivateOffline(licenseKey, path = "")` returns an `OfflineActivationResult` (`file`, `fileName`, `jti`, `replay`); `replay` is `true` when the server returned this machine's existing file without charging. The SDK posts `appId`, `licenseKey`, `hwid` and `nonce` (and `appSecret` when the client has one) to `POST /auth/offline/activate`, with the same HWID and nonce generator as `Login()` and the same retry policy, and verifies the returned file (signature against your public key(s), app id, this machine's HWID) **before** writing anything. With a non-empty `path` the file is written byte-for-byte through a temp file in the same directory and an atomic replace, creating parent directories; with an empty `path` nothing is written and `result.file` holds the text.
 
-An empty license key or a missing App Secret throws `std::invalid_argument` without sending a request. Every other failure throws `authforge::AuthForgeError`; nothing is written, an existing file at `path` is left untouched, an existing session is not touched and the client is not authenticated. It never calls `onFailure` or `std::exit`.
+An empty license key throws `std::invalid_argument` without sending a request. Every other failure throws `authforge::AuthForgeError`; nothing is written, an existing file at `path` is left untouched, an existing session is not touched and the client is not authenticated. It never calls `onFailure` or `std::exit`.
 
 | Code | Class | Meaning |
 |---|---|---|
@@ -300,7 +320,7 @@ An empty license key or a missing App Secret throws `std::invalid_argument` with
 | `offline_file_rejected` | definitive | The returned file failed local verification; `what()` carries the reason (`offline_file_rejected: bad_signature`, `hwid_mismatch`, `wrong_app`, ...) |
 | `file_write_failed` | transient | Writing `path` failed (permissions, disk); the client is not authenticated. Retrying is free for the same machine |
 | `unexpected_response` | transient | Malformed response (for example a success without a file) |
-| others | as in [Failure Handling](#failure-handling) | `invalid_key`, `revoked`, `no_credits`, `rate_limited`, `network_error`, ... |
+| others | as in [Failure Handling](#failure-handling) | `invalid_key`, `revoked`, `invalid_app`, `app_secret_required`, `no_credits`, `rate_limited`, `network_error`, ... |
 
 ## Update windows
 
@@ -356,16 +376,17 @@ If authentication fails, the SDK calls your `onFailure` callback if one is provi
 
 **`ValidateLicense()`** always returns a `ValidateLicenseResult` and does not invoke `onFailure` or exit the process.
 
-`Login()` and background checks pass an `authforge::AuthForgeError` as `exc`, with `code()`, `isTransient()` and `isFatal()`. For server codes `exc->what()` equals the code, except for a `rate_limited` answer that says which limit was hit (see below). A non-2xx response with a JSON body yields the server's clean code on both login and check-ins (`what()` is `invalid_key`, not `http_error_401: {...}`); only non-JSON error pages become `http_error_<status>`. `authforge::IsTransientErrorCode(code)` exposes the same classification. `ActivateOffline()` and `SelfBan()` throw the same `authforge::AuthForgeError` to their caller instead of calling `onFailure`.
+`Login()` and background checks pass an `authforge::AuthForgeError` as `exc`, with `code()`, `isTransient()` and `isFatal()`. For server codes `exc->what()` equals the code, except for a `rate_limited` answer that says which limit was hit and for `app_secret_required`, whose `what()` also says what to change (see below). A non-2xx response with a JSON body yields the server's clean code on both login and check-ins (`what()` is `invalid_key`, not `http_error_401: {...}`); only non-JSON error pages become `http_error_<status>`. `authforge::IsTransientErrorCode(code)` exposes the same classification. `ActivateOffline()` and `SelfBan()` throw the same `authforge::AuthForgeError` to their caller instead of calling `onFailure`.
 
 | Class | Codes | Background check (`heartbeat_failed`) |
 |---|---|---|
-| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `signature_mismatch`, and for `ActivateOffline()`: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected` | The session is cleared (`Logout()`) before `onFailure` runs, so `IsAuthenticated()` is `false`; check-ins stop |
+| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required` (the app requires its app secret and the client has none), `signature_mismatch`, and for `ActivateOffline()`: `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected` | The session is cleared (`Logout()`) before `onFailure` runs, so `IsAuthenticated()` is `false`; check-ins stop |
 | Transient | Everything else: `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `replay_detected`, `unexpected_response`, `http_error_<status>`, `invalid_json_response`, `response_not_json_object`, `network_error`, `timeout`, and any unknown code | The session is kept, `onFailure` runs, and check-ins continue at the next interval |
 
 - With renewal off, a transient check-in failure after the session's lifetime has passed is reported as `session_expired` (definitive), and the default mode ends the session with `session_expired` at the end of its lifetime. With renewal on, both renew first; `session_expired` is reported only when the lifetime is over and the renewal did not succeed.
 - On check-ins, `hwid_mismatch` means this device's HWID is no longer bound to the license (for example after an HWID reset), and `blocked` means the HWID or IP is blacklisted or not on the app's whitelist.
 - `unexpected_response` means a check-in failure body that is not `{"status":"failed","error":"<code>"}` (for example a proxy error in JSON). It is never treated as a verdict; `what()` keeps the raw `status`/`error`.
+- `app_secret_required` means the app requires its app secret and the client sent none (see [Without the app secret](#without-the-app-secret)). It is never retried, and a renewal answered with it ends the session with that code. `what()` (also `GetLastFailure()->message`) is `app_secret_required: this app requires its app secret and the request sent none. Give the client the app secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement`; `code()`, `GetLastFailure()->code` and `ValidateLicenseResult::errorCode` are exactly `app_secret_required`, so match on the code and show the message.
 - `signature_mismatch` is reported for a response whose signature does not verify and for a correctly signed validate, renewal or check-in response whose `hwid` or `licenseKey` is not this client's (the ones it sent; for a check-in, the session's). In the second case the exception's `what()` is `signature_mismatch: signed response is for a different device or license`; `ValidateLicenseResult::errorCode` is the bare `signature_mismatch`.
 - `rate_limited` can say which limit was hit. When the server's answer names it, `what()` (also `GetLastFailure()->message` and `ValidateLicenseResult::errorMessage`) reads, for example, `rate_limited: this license was checked more than 20 times in the last minute; retry in 37 seconds`. The limit is this license, this device's use of the license, the license across all its devices, or this IP address. The code does not change: `code()`, `GetLastFailure()->code` and `ValidateLicenseResult::errorCode` are exactly `rate_limited`, and the failure is transient, so match on the code and show the message. The text comes from the server's unsigned answer and is for display only: the SDK builds it from its own sentences and two numbers it checks, decides nothing from it, and does not wait for the time it names. An older server, or an answer without usable details, gives the bare `rate_limited`.
 - Unknown snake_case server codes are passed through as-is instead of becoming `unknown_error`.
@@ -435,7 +456,7 @@ client.SelfBan("", "", true, true, true);
 
 `SelfBan(...)` chooses request mode automatically:
 - Uses post-session mode when a session token is available (`sessionToken` arg or current SDK session).
-- Falls back to pre-session mode with `licenseKey` + nonce + app secret.
+- Falls back to pre-session mode with `licenseKey` + nonce (and the app secret when the client has one).
 - In pre-session mode, revoke is always disabled client-side to avoid unsafe key revocations.
 - Not available after `LoginFromFile()`: offline sessions have no server session, so `SelfBan()` with no explicit `licenseKey` / `sessionToken` throws `std::invalid_argument("offline_session")` without contacting the server.
 

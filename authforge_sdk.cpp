@@ -585,6 +585,13 @@ std::optional<int> WholeNumberInRange(const std::string &text, int min, int max)
 constexpr std::array<int, 2> kRateLimitRetryDelays = {2, 5};
 constexpr int kNetworkRetryDelay = 2;
 
+// what() for app_secret_required: the app requires its app secret and this
+// client sent none. Final until the client is given the secret or the app's
+// setting is changed, so the sentence names both.
+constexpr const char *kAppSecretRequiredMessage =
+    "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+    "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+
 // The stop flag of the background check thread this code runs on; null on
 // every other thread.
 thread_local const std::atomic<bool> *tlsHeartbeatStop = nullptr;
@@ -615,6 +622,7 @@ bool IsTransientErrorCode(const std::string &code) {
       "malformed_request",
       "app_disabled",
       "invalid_app",
+      "app_secret_required",
       "offline_activation_disabled",
       "offline_activation_requires_perpetual",
       "offline_activation_requires_seats",
@@ -814,8 +822,10 @@ AuthForgeClient::AuthForgeClient(
   if (appId_.empty()) {
     throw std::invalid_argument("app_id must be a non-empty string");
   }
-  // Empty appSecret is valid for offline-only clients (LoginFromFile).
-  // Online APIs (Login, ValidateLicense, SelfBan) still require a secret.
+  // The app secret is optional. Empty: the client sends no app secret. That
+  // is right for an app that does not require it (the app's setting in the
+  // dashboard) and for offline-only clients (LoginFromFile). An app that
+  // requires it answers such a request app_secret_required.
   // Drop blanks/duplicates while preserving caller order: the first slot is
   // treated as the *current* key by tools/diagnostics.
   std::vector<std::string> deduped;
@@ -923,10 +933,6 @@ bool AuthForgeClient::Login(const std::string &licenseKey) {
   if (licenseKey.empty()) {
     throw std::invalid_argument("license_key must be a non-empty string");
   }
-  if (appSecret_.empty()) {
-    throw std::invalid_argument(
-        "app_secret is required for online APIs; omit it only when using LoginFromFile");
-  }
 
   try {
     ValidateAndStore(licenseKey);
@@ -953,13 +959,6 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
     result.errorMessage = result.errorCode;
     return result;
   }
-  if (appSecret_.empty()) {
-    result.valid = false;
-    result.errorCode =
-        "app_secret is required for online APIs; omit it only when using LoginFromFile";
-    result.errorMessage = result.errorCode;
-    return result;
-  }
 
   try {
     const std::string nonce = nonce_();
@@ -970,11 +969,13 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
     ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Validate, false, &result);
     return result;
   } catch (const AuthForgeError &exc) {
-    // A response bound to another device or license, and a rate limit the
-    // server explained, say more in the message; errorCode stays the bare
-    // code so callers can match on it.
+    // A response bound to another device or license, a rate limit the server
+    // explained, and an app that requires the app secret this client does
+    // not have, say more in the message; errorCode stays the bare code so
+    // callers can match on it.
     result.valid = false;
-    const bool bareCode = exc.code() == "signature_mismatch" || exc.code() == "rate_limited";
+    const bool bareCode = exc.code() == "signature_mismatch" || exc.code() == "rate_limited" ||
+                          exc.code() == "app_secret_required";
     result.errorCode = bareCode ? exc.code() : std::string(exc.what());
     result.errorMessage = exc.what();
     return result;
@@ -1040,17 +1041,7 @@ bool AuthForgeClient::SelfBan(
     if (resolvedLicenseKey.empty()) {
       throw std::invalid_argument("missing_license_key");
     }
-    if (appSecret_.empty()) {
-      throw std::invalid_argument(
-          "app_secret is required for online APIs; omit it only when using LoginFromFile");
-    }
-    std::string body = BuildJsonBody({
-        {"appId", appId_},
-        {"appSecret", appSecret_},
-        {"licenseKey", resolvedLicenseKey},
-        {"hwid", hwid_},
-        {"nonce", nonce_()},
-    });
+    const std::string body = BuildLicenseKeyBody(resolvedLicenseKey, nonce_());
     // Pre-session self-ban cannot revoke licenses.
     response = PostJson("/auth/selfban", appendFlags(body, false, blacklistHwid, blacklistIp));
   }
@@ -1309,9 +1300,9 @@ void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
   ApplySignedResponse(response, usedNonce, sessionLicenseKey, SigningContext::Heartbeat, true, nullptr, generation);
 }
 
-// Starts the session again with the app secret, the license key and this
-// device (the expired token proves nothing); the server never takes a new
-// seat for it. Checked as a login answer.
+// Starts the session again with the license key and this device, and the app
+// secret when the client has one (the expired token proves nothing); the
+// server never takes a new seat for it. Checked as a login answer.
 void AuthForgeClient::Renew(std::uint64_t generation) {
   std::string licenseKey;
   {
@@ -1360,14 +1351,24 @@ long long AuthForgeClient::SecondsLeftLocked() const {
   return sessionExpiresIn_.has_value() ? *sessionExpiresIn_ - wallClock_() : 0;
 }
 
+// The fields every request that names a license key starts with: validate,
+// renewal, self-ban before a session and offline activation. A client
+// without an app secret sends no appSecret key at all, never an empty one;
+// with a secret the body is appId, appSecret, licenseKey, hwid, nonce.
+std::string AuthForgeClient::BuildLicenseKeyBody(const std::string &licenseKey, const std::string &nonce) const {
+  std::vector<std::pair<std::string, std::string>> fields;
+  fields.emplace_back("appId", appId_);
+  if (!appSecret_.empty()) {
+    fields.emplace_back("appSecret", appSecret_);
+  }
+  fields.emplace_back("licenseKey", licenseKey);
+  fields.emplace_back("hwid", hwid_);
+  fields.emplace_back("nonce", nonce);
+  return BuildJsonBody(fields);
+}
+
 std::string AuthForgeClient::BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const {
-  std::string body = BuildJsonBody({
-      {"appId", appId_},
-      {"appSecret", appSecret_},
-      {"licenseKey", licenseKey},
-      {"hwid", hwid_},
-      {"nonce", nonce},
-  });
+  std::string body = BuildLicenseKeyBody(licenseKey, nonce);
   // BuildJsonBody always emits string values; splice ttlSeconds in as a raw
   // integer when the caller requested a custom session lifetime.
   if (ttlSeconds_ > 0 && body.size() >= 2 && body.back() == '}') {
@@ -1737,6 +1738,9 @@ AuthForgeError AuthForgeClient::ServerFailure(const std::string &responseJson) c
   const std::string code = ExtractServerError(responseJson);
   if (code == "rate_limited") {
     return AuthForgeError(code, RateLimitMessage(responseJson));
+  }
+  if (code == "app_secret_required") {
+    return AuthForgeError(code, kAppSecretRequiredMessage);
   }
   return AuthForgeError(code);
 }

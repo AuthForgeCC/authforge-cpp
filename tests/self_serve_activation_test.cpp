@@ -4,8 +4,9 @@
 // transport that answers with the case's response, with the local HWID set to
 // config.hwid through the HWID override, and checks every `expect` field plus
 // the request itself. Also covers: an existing file at `path` survives every
-// failure, a missing app secret fails before any request, write failures, and
-// that the activation request carries the same HWID as Login. Built with
+// failure, a client without an app secret sends the request without the
+// appSecret key, the app_secret_required answer, write failures, and that the
+// activation request carries the same HWID as Login. Built with
 // -DAUTHFORGE_BUILD_TESTS=ON and run through ctest.
 //
 // Including the implementation file gives the test the SDK's private JSON
@@ -229,6 +230,24 @@ void CheckRequest(const std::string &label, const Config &config, const Request 
   Check(IsHex32(Str(body.Get("nonce"))), label + ": body nonce is a fresh 32-hex nonce (got " + Str(body.Get("nonce")) + ")");
 }
 
+// The keys of a JSON request body in the order they were sent, joined with
+// commas; "<not JSON>" for anything else.
+std::string BodyKeys(const std::string &body) {
+  try {
+    const JsonNode node = JsonReader(body).ParseDocument();
+    if (node.kind != JsonNode::Kind::Object) {
+      return "<not JSON>";
+    }
+    std::string keys;
+    for (const auto &entry : node.object) {
+      keys += (keys.empty() ? "" : ",") + entry.first;
+    }
+    return keys;
+  } catch (const std::exception &) {
+    return "<not JSON>";
+  }
+}
+
 std::string BodyField(const std::string &body, const std::string &key) {
   try {
     return Str(JsonReader(body).ParseDocument().Get(key));
@@ -308,10 +327,12 @@ void RunCase(const Config &config, const JsonNode &testCase, const fs::path &roo
     Check(h.requests->size() == 1 && h.sleeps->empty(), label + ": one request, no retries");
 
     // The written file works with LoginFromFile on a client with no secret.
+    // It makes no request; a closed local port keeps it that way whatever is
+    // called on it.
     std::vector<std::string> offlineFailures;
     AuthForgeClient offlineClient(
         config.appId, "", config.publicKey, authforge::OnlineHeartbeat::Off, 900,
-        AuthForgeClient::kDefaultApiBaseUrl,
+        "http://127.0.0.1:9",
         [&offlineFailures](const std::string &reason, const std::exception *) { offlineFailures.push_back(reason); },
         15, 0, config.hwid);
     Check(offlineClient.LoginFromFile(target.string()) && offlineFailures.empty(),
@@ -423,23 +444,119 @@ int main(int argc, char **argv) {
   const std::string successBody = activated != nullptr ? Need(Need(*activated, "response"), "body").raw : "";
   const std::string successFile = activated != nullptr ? Str(Need(*activated, "expect").Get("fileWritten")) : "";
 
-  // 2. Missing app secret: fails fast, no request, nothing written.
+  // 2. No app secret: the request is sent without an appSecret key, and an
+  // app that does not require its secret activates the machine as usual.
   {
     Harness h(config, "", config.hwid);
     h.script->push_back(Http(201, successBody));
     const fs::path target = tempRoot / "no-secret" / "license.authforge";
-    bool threwInvalidArgument = false;
+    std::string failure;
     try {
-      h.client->ActivateOffline(config.licenseKey, target.string());
-    } catch (const std::invalid_argument &exc) {
-      threwInvalidArgument = std::string(exc.what()).find("app_secret is required") != std::string::npos;
+      const auto result = h.client->ActivateOffline(config.licenseKey, target.string());
+      Check(result.file == successFile, "no app secret: result.file is the verified file");
+    } catch (const std::exception &exc) {
+      failure = exc.what();
+    }
+    Check(failure.empty(), "no app secret: activates (got " + failure + ")");
+    Check(h.requests->size() == 1 && h.sleeps->empty(), "no app secret: one request, no retries");
+    if (!h.requests->empty()) {
+      const Request &request = h.requests->front();
+      Check(request.url == "http://127.0.0.1:9/auth/offline/activate", "no app secret: request URL (got " + request.url + ")");
+      Check(BodyKeys(request.body) == "appId,licenseKey,hwid,nonce",
+            "no app secret: body is appId, licenseKey, hwid, nonce (got " + request.body + ")");
+      Check(request.body.find("appSecret") == std::string::npos, "no app secret: the body does not mention appSecret");
+      Check(BodyField(request.body, "appId") == config.appId && BodyField(request.body, "licenseKey") == config.licenseKey &&
+                BodyField(request.body, "hwid") == config.hwid && IsHex32(BodyField(request.body, "nonce")),
+            "no app secret: the other fields are as with a secret");
+    }
+    std::string onDisk;
+    try {
+      onDisk = ReadFile(target);
     } catch (...) {
     }
-    Check(threwInvalidArgument, "missing app secret: std::invalid_argument (same as Login)");
-    Check(h.requests->empty(), "missing app secret: no request");
-    Check(!fs::exists(target.parent_path()), "missing app secret: nothing written");
-    Check(!h.client->IsAuthenticated(), "missing app secret: not authenticated");
-    Check(h.exits->empty() && h.failures->empty(), "missing app secret: no exit, no onFailure");
+    Check(onDisk == successFile, "no app secret: file written byte-for-byte");
+    Check(h.client->IsAuthenticated() && h.client->GetSessionKind() == authforge::SessionKind::Offline,
+          "no app secret: offline session");
+    Check(h.exits->empty() && h.failures->empty(), "no app secret: no exit, no onFailure");
+  }
+
+  // 2b. With an app secret the body is what it always was, in this order.
+  {
+    Harness h(config, config.appSecret, config.hwid);
+    h.script->push_back(Http(201, successBody));
+    try {
+      h.client->ActivateOffline(config.licenseKey);
+    } catch (const std::exception &exc) {
+      Check(false, std::string("with an app secret: activates (got ") + exc.what() + ")");
+    }
+    Check(h.requests->size() == 1 && BodyKeys(h.requests->front().body) == "appId,appSecret,licenseKey,hwid,nonce",
+          "with an app secret: body is appId, appSecret, licenseKey, hwid, nonce (got " +
+              (h.requests->empty() ? std::string() : h.requests->front().body) + ")");
+    Check(!h.requests->empty() && BodyField(h.requests->front().body, "appSecret") == config.appSecret,
+          "with an app secret: the secret is sent");
+  }
+
+  // 2c. An app that requires its app secret answers app_secret_required:
+  // definitive, not retried, nothing written, and what() says what to change.
+  for (const bool preexisting : {false, true}) {
+    const std::string label = preexisting ? "app_secret_required (existing file)" : "app_secret_required";
+    const std::string message =
+        "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+        "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+    Harness h(config, "", config.hwid);
+    h.script->push_back(Http(401, "{\"status\":\"failed\",\"error\":\"app_secret_required\"}"));
+    const fs::path target =
+        tempRoot / (preexisting ? "secret-required-existing" : "secret-required") / "license.authforge";
+    const std::string oldContents = "OLD FILE CONTENTS\r\nkeep me\n";
+    if (preexisting) {
+      WriteFile(target, oldContents);
+    }
+    std::string code;
+    std::string what;
+    bool fatal = false;
+    try {
+      h.client->ActivateOffline(config.licenseKey, target.string());
+    } catch (const AuthForgeError &exc) {
+      code = exc.code();
+      what = exc.what();
+      fatal = exc.isFatal();
+    } catch (...) {
+      code = "other";
+    }
+    Check(code == "app_secret_required" && fatal, label + ": AuthForgeError(app_secret_required), definitive (got " + code + ")");
+    Check(what == message, label + ": what() says what to change (got " + what + ")");
+    Check(h.requests->size() == 1 && h.sleeps->empty(), label + ": one request, not retried");
+    Check(!h.requests->empty() && BodyKeys(h.requests->front().body) == "appId,licenseKey,hwid,nonce",
+          label + ": the request had no appSecret key");
+    if (preexisting) {
+      std::string onDisk;
+      try {
+        onDisk = ReadFile(target);
+      } catch (...) {
+      }
+      Check(onDisk == oldContents, label + ": existing file untouched");
+    } else {
+      Check(!fs::exists(target.parent_path()), label + ": nothing written");
+    }
+    Check(!h.client->IsAuthenticated() && h.client->GetSessionKind() == authforge::SessionKind::None,
+          label + ": not authenticated");
+    Check(h.exits->empty() && h.failures->empty() && !h.client->GetLastFailure().has_value(),
+          label + ": no exit, no onFailure");
+  }
+
+  // 2d. The license key is still checked first on a client without a secret.
+  {
+    Harness h(config, "", config.hwid);
+    h.script->push_back(Http(201, successBody));
+    std::string thrown;
+    try {
+      h.client->ActivateOffline("", "");
+    } catch (const std::invalid_argument &exc) {
+      thrown = exc.what();
+    } catch (...) {
+    }
+    Check(thrown == "license_key must be a non-empty string" && h.requests->empty(),
+          "no app secret, empty license key: std::invalid_argument for the key, no request");
   }
 
   // 3. Empty license key: fails fast, no request.
@@ -603,7 +720,7 @@ int main(int argc, char **argv) {
   // 9. Classification of the new codes.
   for (const char *code : {"offline_activation_disabled", "offline_activation_requires_perpetual",
                            "offline_activation_requires_seats", "offline_activation_limit_reached",
-                           "offline_file_rejected"}) {
+                           "offline_file_rejected", "app_secret_required"}) {
     Check(!authforge::IsTransientErrorCode(code), std::string(code) + " is definitive");
   }
   for (const char *code : {"unexpected_response", "file_write_failed", "no_credits", "rate_limited", "invalid_key"}) {

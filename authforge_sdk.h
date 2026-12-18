@@ -25,7 +25,8 @@ namespace authforge {
 
 /// True unless `code` is a definitive AuthForge verdict. Definitive codes:
 /// revoked, expired, hwid_mismatch, blocked, session_expired,
-/// malformed_request, app_disabled, invalid_app, the self-serve offline
+/// malformed_request, app_disabled, invalid_app, app_secret_required (the app
+/// requires its app secret and the client has none), the self-serve offline
 /// activation refusals (offline_activation_disabled,
 /// offline_activation_requires_perpetual, offline_activation_requires_seats,
 /// offline_activation_limit_reached) and the SDK-local signature_mismatch
@@ -36,11 +37,17 @@ namespace authforge {
 bool IsTransientErrorCode(const std::string &code);
 
 /// Error thrown by the online APIs and passed to onFailure. For server codes
-/// what() equals code(), except for a rate_limited answer in which the server
-/// names the limit: what() is then a sentence for the developer, such as
-/// "rate_limited: this license was checked more than 20 times in the last
-/// minute; retry in 37 seconds", and code() is still "rate_limited". Match on
-/// code(), never on what().
+/// what() equals code(), with two exceptions. For a rate_limited answer in
+/// which the server names the limit, what() is a sentence for the developer,
+/// such as "rate_limited: this license was checked more than 20 times in the
+/// last minute; retry in 37 seconds", and code() is still "rate_limited". For
+/// app_secret_required (the app requires its app secret and the client sent
+/// none), what() is the code followed by what to change
+/// ("app_secret_required: this app requires its app secret and the request
+/// sent none. Give the client the app secret, or stop requiring it in the
+/// AuthForge dashboard: the app's Settings, General, App secret
+/// requirement"), and code() is still "app_secret_required". Match on code(),
+/// never on what().
 class AuthForgeError : public std::runtime_error {
 public:
   explicit AuthForgeError(const std::string &code) : std::runtime_error(code), code_(code) {}
@@ -68,7 +75,8 @@ struct AuthForgeFailure {
   /// bad_signature, ...).
   std::string code;
   /// what() of the error (for server codes, the code itself; for a
-  /// rate_limited answer that names the limit, the sentence that says so).
+  /// rate_limited answer that names the limit, the sentence that says so; for
+  /// app_secret_required, the code followed by what to change).
   std::string message;
 };
 
@@ -263,9 +271,13 @@ public:
   /// comma-separated trust list (current,previous) so callers can roll a key
   /// by re-deploying with an env var change.
   ///
-  /// appSecret may be empty when the client will only call LoginFromFile
-  /// (air-gapped builds should not ship the secret). Online APIs still
-  /// require a non-empty secret.
+  /// appSecret is optional: pass "" for none. It is needed only while the app
+  /// requires its app secret (the app's Settings, General, "App secret
+  /// requirement" in the dashboard); such an app answers a request without it
+  /// app_secret_required. With "" the client sends no secret on Login,
+  /// ValidateLicense, renewal, SelfBan and ActivateOffline, and the build
+  /// then contains nothing secret. Also pass "" when the client will only
+  /// call LoginFromFile. A non-empty secret is sent as before.
   ///
   /// ttlSeconds requests the grace period duration in seconds for
   /// /auth/validate (how long the app keeps running on the signed session
@@ -399,21 +411,26 @@ public:
 
   /// Returns false when the license is refused or the server cannot be
   /// reached; GetLastFailure() (or onFailure) says why. Throws
-  /// std::invalid_argument for an empty key or a missing app secret.
+  /// std::invalid_argument for an empty key. A client without an app secret
+  /// sends the request without one; an app that requires its app secret
+  /// answers it app_secret_required (definitive, never retried).
   bool Login(const std::string &licenseKey);
   /// Same cryptographic validation as Login without persisting session state or starting heartbeats.
+  /// For an app that requires the app secret this client does not have,
+  /// errorCode is exactly "app_secret_required".
   ValidateLicenseResult ValidateLicense(const std::string &licenseKey);
   /// Reports this device (and, when blacklistIp is true, the caller's IP
   /// address) to AuthForge, revoking the current session's license when
   /// revokeLicense is true. blacklistIp is false by default, as on the
   /// server: an IP address is often shared (an office, a school, a carrier's
   /// NAT), so blocking it can lock out other customers. Uses the current
-  /// session token, else licenseKey (or the session's key) with the app
-  /// secret. Returns true on success.
-  /// Throws AuthForgeError when the server refuses or cannot be reached, and
-  /// std::invalid_argument before any request: "offline_session" on an
-  /// offline session without a key or token, "missing_license_key", or a
-  /// missing app secret. Never calls onFailure and never exits.
+  /// session token, else licenseKey (or the session's key), with the app
+  /// secret when the client has one. Returns true on success.
+  /// Throws AuthForgeError when the server refuses or cannot be reached
+  /// (app_secret_required when the app requires the app secret and the client
+  /// has none), and std::invalid_argument before any request:
+  /// "offline_session" on an offline session without a key or token, or
+  /// "missing_license_key". Never calls onFailure and never exits.
   bool SelfBan(const std::string &licenseKey = "",
                const std::string &sessionToken = "",
                bool revokeLicense = true,
@@ -483,9 +500,10 @@ public:
   /// Self-serve offline activation: one online call (POST
   /// /auth/offline/activate) that turns a license key into a lifetime
   /// `.authforge` file bound to this machine's HWID (the same HWID Login
-  /// sends). Requires the app secret. The app owner is charged 2 credits for
-  /// a new machine; a machine that already had a file gets the same bytes
-  /// back for free (`replay`).
+  /// sends). Sends the app secret when the client has one; an app that
+  /// requires it refuses a call without it (app_secret_required). The app
+  /// owner is charged 2 credits for a new machine; a machine that already had
+  /// a file gets the same bytes back for free (`replay`).
   ///
   /// The returned file is verified locally (signature against the configured
   /// public key(s), app id, HWID) before anything is written. When `path` is
@@ -495,8 +513,8 @@ public:
   /// SessionKind::Offline, variables and GetOfflineLicense() populated, no
   /// background checks.
   ///
-  /// Throws std::invalid_argument when licenseKey or the app secret is empty
-  /// (no request is sent). Every other failure throws AuthForgeError
+  /// Throws std::invalid_argument when licenseKey is empty (no request is
+  /// sent). Every other failure throws AuthForgeError
   /// (code(), isFatal()); nothing is written, the existing file at `path` is
   /// left untouched and no session is started. Unlike Login this never calls
   /// onFailure or std::exit. Codes include the server's
@@ -588,6 +606,10 @@ private:
   /// Only a well-formed failure ({"status":"failed","error":"<code>"}) is an
   /// AuthForge verdict; any other non-success body is unexpected_response.
   static void RejectMalformedFailure(const std::string &responseJson);
+  /// The JSON body of a request that names a license key: appId, appSecret
+  /// when the client has one (the key is left out otherwise, never sent
+  /// empty), licenseKey, hwid, nonce.
+  std::string BuildLicenseKeyBody(const std::string &licenseKey, const std::string &nonce) const;
   std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const;
   void ValidateAndStore(const std::string &licenseKey);
   void ApplySignedResponse(
@@ -606,7 +628,8 @@ private:
   static HttpResponse CurlPost(const std::string &url, const std::string &body, long timeoutSeconds);
   std::string ExtractServerError(const std::string &responseJson) const;
   /// The error a failed answer becomes: ExtractServerError's code, with
-  /// RateLimitMessage's text as what() when that code is rate_limited.
+  /// RateLimitMessage's text as what() when that code is rate_limited, and
+  /// the sentence that says what to change when it is app_secret_required.
   AuthForgeError ServerFailure(const std::string &responseJson) const;
   /// what() for a rate_limited answer: which limit was hit and when its
   /// minute ends, as far as the answer says so in the expected form, else the
@@ -740,6 +763,7 @@ private:
   std::optional<AuthForgeFailure> lastFailure_;
   std::unordered_set<std::string> knownServerErrors_ = {
       "invalid_app",
+      "app_secret_required",
       "invalid_key",
       "expired",
       "revoked",

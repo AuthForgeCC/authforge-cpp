@@ -22,6 +22,21 @@ namespace authforge {
 // Befriended by AuthForgeClient (see authforge_sdk.h) so the test can drive
 // the private heartbeat entry point and read its state.
 struct OfflineVectorsTestAccess {
+  using Response = AuthForgeClient::HttpResponse;
+
+  // Answers every request with `status` and `body` and records the URL and
+  // the body it was sent, instead of using the network.
+  static void AnswerRequests(AuthForgeClient &client, long status, const std::string &body,
+                             std::vector<std::pair<std::string, std::string>> *sent) {
+    client.transport_ = [status, body, sent](const std::string &url, const std::string &requestBody, long) {
+      sent->emplace_back(url, requestBody);
+      Response response;
+      response.transportOk = true;
+      response.status = status;
+      response.body = body;
+      return response;
+    };
+  }
   static void StartHeartbeatOnce(AuthForgeClient &client) { client.StartHeartbeatOnce(); }
   // What LoginFromFile does with a file it has verified.
   static void ApplyOfflineLicense(AuthForgeClient &client, const OfflineLicense &license) {
@@ -263,13 +278,36 @@ int main(int argc, char **argv) {
     Check(!t.client->IsAuthenticated(), "logout clears auth");
     Check(t.client->GetSessionKind() == authforge::SessionKind::None, "logout clears session kind");
     Check(!t.client->GetOfflineLicense().has_value(), "logout clears offline license");
+    // The same client, which has no app secret, can log in online: the
+    // request goes out without an appSecret key and the server decides.
+    std::vector<std::pair<std::string, std::string>> sent;
+    authforge::OfflineVectorsTestAccess::AnswerRequests(*t.client, 401, "{\"status\":\"failed\",\"error\":\"invalid_key\"}",
+                                                        &sent);
     bool loginThrew = false;
+    bool loggedIn = true;
     try {
-      t.client->Login("XXXX-XXXX-XXXX-XXXX");
-    } catch (const std::invalid_argument &ex) {
-      loginThrew = std::string(ex.what()).find("app_secret is required") != std::string::npos;
+      loggedIn = t.client->Login("XXXX-XXXX-XXXX-XXXX");
+    } catch (const std::exception &) {
+      loginThrew = true;
     }
-    Check(loginThrew, "Login requires app secret on an offline-only client");
+    Check(!loginThrew && !loggedIn, "Login on a client without an app secret asks the server and returns false");
+    const auto last = t.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "login_failed" && last->code == "invalid_key",
+          "Login without an app secret fails with the server's code (got " +
+              (last.has_value() ? last->code : std::string("no failure")) + ")");
+    Check(t.failures.size() == 1 && t.failures[0].first == "login_failed", "Login without an app secret reports once");
+    Check(sent.size() == 1 && sent[0].first == "http://127.0.0.1:9/auth/validate",
+          "Login without an app secret sends one request to /auth/validate");
+    if (sent.size() == 1) {
+      const authforge::JsonNode body = authforge::JsonReader(sent[0].second).ParseDocument();
+      std::string keys;
+      for (const auto &entry : body.object) {
+        keys += (keys.empty() ? "" : ",") + entry.first;
+      }
+      Check(keys == "appId,licenseKey,hwid,nonce", "Login without an app secret sends no appSecret key (got " + keys + ")");
+      Check(Str(body.Get("licenseKey")) == "XXXX-XXXX-XXXX-XXXX" && Str(body.Get("hwid")) == t.client->GetHwid(),
+            "Login without an app secret sends the key and the HWID");
+    }
   }
 
   // 4b. Offline SelfBan is a local error and never reaches the network. The

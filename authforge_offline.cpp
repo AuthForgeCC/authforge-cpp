@@ -874,24 +874,14 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
   if (licenseKey.empty()) {
     throw std::invalid_argument("license_key must be a non-empty string");
   }
-  if (appSecret_.empty()) {
-    throw std::invalid_argument(
-        "app_secret is required for online APIs; omit it only when using LoginFromFile");
-  }
 
   OfflineActivationResult result;
   VerifyLicenseFileResult verified;
   try {
-    // Same HWID and nonce generator as Login; PostJson applies the same base
-    // URL, timeout and retry policy (rate_limited with a fresh nonce,
-    // one network retry).
-    const std::string body = BuildJsonBody({
-        {"appId", appId_},
-        {"appSecret", appSecret_},
-        {"licenseKey", licenseKey},
-        {"hwid", hwid_},
-        {"nonce", nonce_()},
-    });
+    // Same HWID and nonce generator as Login, and the app secret only when
+    // the client has one; PostJson applies the same base URL, timeout and
+    // retry policy (rate_limited with a fresh nonce, one network retry).
+    const std::string body = BuildLicenseKeyBody(licenseKey, nonce_());
     const std::string response = PostJson("/auth/offline/activate", body);
 
     JsonValue status;

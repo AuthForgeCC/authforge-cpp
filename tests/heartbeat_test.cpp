@@ -93,6 +93,10 @@ struct HeartbeatTestAccess {
     std::lock_guard<std::mutex> guard(client.lock_);
     return client.sessionExpiresIn_;
   }
+  // True when `code` is in the client's list of known server codes.
+  static bool KnownServerError(const AuthForgeClient &client, const std::string &code) {
+    return client.knownServerErrors_.count(code) != 0;
+  }
 };
 
 } // namespace authforge
@@ -238,8 +242,10 @@ struct Harness {
   // Renewal is off unless asked for: most sections pin the check-in contract
   // that holds without it. std::nullopt keeps the SDK default.
   explicit Harness(authforge::OnlineHeartbeat mode = authforge::OnlineHeartbeat::On,
-                   std::optional<bool> autoRenew = false) {
-    client.reset(Create(mode, server, recorder, autoRenew));
+                   std::optional<bool> autoRenew = false,
+                   const std::string &appSecret = "secret-test",
+                   int ttlSeconds = 0) {
+    client.reset(Create(mode, server, recorder, autoRenew, appSecret, ttlSeconds));
   }
 
   // The client reads `clock` from now on; seed after this.
@@ -251,10 +257,12 @@ struct Harness {
   static AuthForgeClient *Create(authforge::OnlineHeartbeat mode,
                                  const std::shared_ptr<FakeServer> &server,
                                  const std::shared_ptr<Recorder> &recorder,
-                                 std::optional<bool> autoRenew = false) {
+                                 std::optional<bool> autoRenew = false,
+                                 const std::string &appSecret = "secret-test",
+                                 int ttlSeconds = 0) {
     auto *created = new AuthForgeClient(
         "app-test",
-        "secret-test",
+        appSecret,
         kPublicKey,
         mode,
         900,
@@ -281,7 +289,7 @@ struct Harness {
           }
         },
         15,
-        0,
+        ttlSeconds,
         "hwid-test");
     if (autoRenew.has_value()) {
       created->SetAutoRenew(*autoRenew);
@@ -379,6 +387,316 @@ void ExpectTick(const std::string &label, std::vector<Response> script, const Ex
   Check(h.server->Requests() == want.requests,
         label + ": " + std::to_string(want.requests) + " request(s) (got " + std::to_string(h.server->Requests()) + ")");
   Check(h.Sleeps() == want.sleeps, label + ": sleeps " + Join(want.sleeps) + " (got " + Join(h.Sleeps()) + ")");
+}
+
+// what() of an app_secret_required failure, on every surface that has a text.
+const std::string kAppSecretRequiredMessage =
+    "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
+    "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
+
+// The keys of a JSON request body in the order they were sent, joined with
+// commas ("appId,licenseKey,hwid,nonce"); "<not JSON>" for anything else.
+std::string BodyKeys(const std::string &body) {
+  try {
+    const authforge::JsonNode node = authforge::JsonReader(body).ParseDocument();
+    if (node.kind != authforge::JsonNode::Kind::Object) {
+      return "<not JSON>";
+    }
+    std::string keys;
+    for (const auto &entry : node.object) {
+      keys += (keys.empty() ? "" : ",") + entry.first;
+    }
+    return keys;
+  } catch (const std::exception &) {
+    return "<not JSON>";
+  }
+}
+
+// The app secret is optional. A client created with "" (the one way this SDK
+// takes "no secret") makes every online call and sends no appSecret key; a
+// client with a secret sends exactly the bodies it sent before. An app that
+// requires its secret answers app_secret_required: definitive, never retried,
+// with a message that says what to change.
+void TestOptionalAppSecret(const Vector &validateSuccess) {
+  using Paths = std::vector<std::string>;
+  const std::string nonce = "nonce-validate-001";
+
+  // Login, ValidateLicense, a check-in answered session_expired and the
+  // renewal after it, and SelfBan before a session, against a server that
+  // admits everything. Each body is compared as a whole, so a key that is
+  // sent empty or null, a missing key and a changed order all fail.
+  for (const bool withSecret : {false, true}) {
+    const std::string label = withSecret ? "with an app secret" : "without an app secret";
+    const std::string secretField = withSecret ? "\"appSecret\":\"secret-test\"," : "";
+    const std::string keyBody = "{\"appId\":\"app-test\"," + secretField +
+                                "\"licenseKey\":\"KEY-0000\",\"hwid\":\"hwid-test\",\"nonce\":\"" + nonce + "\"";
+    const std::string keyOnly = withSecret ? "appId,appSecret,licenseKey,hwid,nonce" : "appId,licenseKey,hwid,nonce";
+
+    Harness h(authforge::OnlineHeartbeat::On, true, withSecret ? "secret-test" : "");
+    Access::SetNonce(*h.client, nonce);
+    h.Script({Signed(validateSuccess), Signed(validateSuccess), Failed(401, "session_expired"), Signed(validateSuccess),
+              Http(200, "{\"status\":\"ok\"}"), Http(200, "{\"status\":\"ok\"}")});
+    Check(h.client->Login("KEY-0000"), label + ": Login succeeds");
+    Check(h.client->ValidateLicense("KEY-0000").valid, label + ": ValidateLicense succeeds");
+    Check(Access::Tick(*h.client) && h.client->IsAuthenticated(), label + ": the renewal succeeds");
+    // With a session, SelfBan sends the session token and never the secret.
+    Check(h.client->SelfBan(), label + ": SelfBan with a session succeeds");
+    h.client->Logout();
+    Check(h.client->SelfBan("KEY-0000"), label + ": SelfBan before a session succeeds");
+    Check(h.recorder->Records().empty() && !h.client->GetLastFailure().has_value(), label + ": nothing reported");
+    Check(h.server->Paths() == Paths{"/auth/validate", "/auth/validate", "/auth/heartbeat", "/auth/renew",
+                                     "/auth/selfban", "/auth/selfban"},
+          label + ": validate, validate, check-in, renewal, self-ban, self-ban");
+
+    const auto bodies = h.Bodies();
+    if (bodies.size() != 6) {
+      Check(false, label + ": six requests (got " + std::to_string(bodies.size()) + ")");
+      continue;
+    }
+    Check(bodies[0] == keyBody + "}", label + ": Login body (got " + bodies[0] + ")");
+    Check(bodies[1] == keyBody + "}", label + ": ValidateLicense body (got " + bodies[1] + ")");
+    Check(bodies[3] == keyBody + "}", label + ": renewal body (got " + bodies[3] + ")");
+    Check(bodies[5] == keyBody + ",\"revokeLicense\":false,\"blacklistHwid\":true,\"blacklistIp\":false}",
+          label + ": SelfBan body before a session (got " + bodies[5] + ")");
+    for (const std::size_t index : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+      Check(BodyKeys(bodies[index]) == keyOnly,
+            label + ": request " + std::to_string(index + 1) + " keys are " + keyOnly + " (got " +
+                BodyKeys(bodies[index]) + ")");
+    }
+    Check(BodyKeys(bodies[5]) == keyOnly + ",revokeLicense,blacklistHwid,blacklistIp",
+          label + ": SelfBan keys before a session (got " + BodyKeys(bodies[5]) + ")");
+    // A check-in and a self-ban with a session never carried the secret.
+    Check(BodyKeys(bodies[2]) == "appId,sessionToken,nonce,hwid",
+          label + ": check-in keys (got " + BodyKeys(bodies[2]) + ")");
+    Check(BodyKeys(bodies[4]) == "appId,sessionToken,hwid,revokeLicense,blacklistHwid,blacklistIp",
+          label + ": SelfBan keys with a session (got " + BodyKeys(bodies[4]) + ")");
+    if (!withSecret) {
+      for (std::size_t i = 0; i < bodies.size(); ++i) {
+        Check(bodies[i].find("appSecret") == std::string::npos,
+              label + ": request " + std::to_string(i + 1) + " does not mention appSecret (got " + bodies[i] + ")");
+      }
+    }
+  }
+
+  // ttlSeconds still follows the nonce, with and without a secret.
+  for (const bool withSecret : {false, true}) {
+    const std::string label = withSecret ? "ttlSeconds with an app secret" : "ttlSeconds without an app secret";
+    Harness h(authforge::OnlineHeartbeat::On, true, withSecret ? "secret-test" : "", 7200);
+    Access::SetNonce(*h.client, nonce);
+    h.Script({Signed(validateSuccess)});
+    Check(h.client->Login("KEY-0000"), label + ": Login succeeds");
+    const auto bodies = h.Bodies();
+    const std::string secretField = withSecret ? "\"appSecret\":\"secret-test\"," : "";
+    const std::string want = "{\"appId\":\"app-test\"," + secretField +
+                             "\"licenseKey\":\"KEY-0000\",\"hwid\":\"hwid-test\",\"nonce\":\"" + nonce +
+                             "\",\"ttlSeconds\":7200}";
+    Check(bodies.size() == 1 && bodies[0] == want, label + ": body (got " + (bodies.empty() ? "" : bodies[0]) + ")");
+  }
+
+  // The rotation-aware constructor takes "" the same way.
+  {
+    auto bodies = std::make_shared<std::vector<std::string>>();
+    AuthForgeClient client("app-test", "", std::vector<std::string>{kPublicKey}, authforge::OnlineHeartbeat::Off, 900,
+                           "http://127.0.0.1:9", nullptr, 15, 0, "hwid-test");
+    Access::SetTransport(client, [bodies](const std::string &, const std::string &body, long) {
+      bodies->push_back(body);
+      return Failed(401, "invalid_key");
+    });
+    Access::SetNonce(client, nonce);
+    Check(!client.Login("KEY-0000"), "key list constructor without an app secret: Login refused by the fake server");
+    const auto last = client.GetLastFailure();
+    Check(last.has_value() && last->code == "invalid_key", "key list constructor without an app secret: invalid_key");
+    Check(bodies->size() == 1 && BodyKeys(bodies->front()) == "appId,licenseKey,hwid,nonce",
+          "key list constructor without an app secret: no appSecret key (got " +
+              (bodies->empty() ? std::string() : bodies->front()) + ")");
+  }
+
+  // Arguments are still checked first, and in the same order.
+  {
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    bool threw = false;
+    try {
+      h.client->Login("");
+    } catch (const std::invalid_argument &exc) {
+      threw = std::string(exc.what()) == "license_key must be a non-empty string";
+    }
+    Check(threw, "without an app secret: Login(\"\") throws std::invalid_argument for the key");
+    Check(h.client->ValidateLicense("").errorCode == "missing_license_key",
+          "without an app secret: ValidateLicense(\"\") is missing_license_key");
+    std::string thrown;
+    try {
+      h.client->SelfBan();
+    } catch (const std::invalid_argument &exc) {
+      thrown = exc.what();
+    }
+    Check(thrown == "missing_license_key", "without an app secret: SelfBan() with no key is missing_license_key");
+    Check(h.server->Requests() == 0, "without an app secret: argument errors send nothing");
+  }
+
+  // app_secret_required is a known code and a definitive one.
+  {
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    Check(Access::KnownServerError(*h.client, "app_secret_required"), "app_secret_required is a known server code");
+    Check(!authforge::IsTransientErrorCode("app_secret_required"), "app_secret_required is definitive");
+    const AuthForgeError bare("app_secret_required");
+    Check(bare.isFatal() && !bare.isTransient(), "AuthForgeError(app_secret_required) isFatal");
+    Check(kAppSecretRequiredMessage.rfind("app_secret_required: ", 0) == 0, "the message starts with the code");
+    // Known codes are also read from `status` when the answer has no `error`.
+    h.Script({Http(401, "{\"status\":\"app_secret_required\"}")});
+    Check(!h.client->Login("KEY-0000"), "app_secret_required in status: Login returns false");
+    const auto last = h.client->GetLastFailure();
+    Check(last.has_value() && last->code == "app_secret_required" && last->message == kAppSecretRequiredMessage,
+          "app_secret_required in status: read as the known code");
+  }
+
+  // Login: one request, the bare code, the message, not retried.
+  for (const long status : {401L, 200L}) {
+    const std::string label = "login app_secret_required (" + std::to_string(status) + ")";
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    h.Script({Failed(status, "app_secret_required")});
+    Check(!h.client->Login("KEY-0000"), label + ": Login returns false");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1, label + ": onFailure called once (got " + std::to_string(records.size()) + ")");
+    if (!records.empty()) {
+      const Record &r = records.front();
+      Check(r.reason == "login_failed" && r.typed, label + ": login_failed with an AuthForgeError");
+      Check(r.code == "app_secret_required", label + ": code() is app_secret_required (got " + r.code + ")");
+      Check(!r.transient, label + ": definitive");
+      Check(r.what == kAppSecretRequiredMessage, label + ": what() says what to change (got " + r.what + ")");
+    }
+    const auto last = h.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "login_failed" && last->code == "app_secret_required" &&
+              last->message == kAppSecretRequiredMessage,
+          label + ": GetLastFailure() is login_failed / app_secret_required with the message");
+    Check(h.server->Requests() == 1, label + ": one request (got " + std::to_string(h.server->Requests()) + ")");
+    Check(h.Sleeps().empty(), label + ": no retry delay (got " + Join(h.Sleeps()) + ")");
+    Check(!h.client->IsAuthenticated(), label + ": not authenticated");
+    Check(BodyKeys(h.Bodies().front()) == "appId,licenseKey,hwid,nonce", label + ": the request had no appSecret key");
+  }
+  {
+    // Without onFailure: false, nothing on stderr, no exit, and
+    // GetLastFailure() says what to change.
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    Access::ClearOnFailure(*h.client);
+    auto exits = std::make_shared<std::vector<int>>();
+    Access::SetExit(*h.client, [exits](int code) { exits->push_back(code); });
+    h.Script({Failed(401, "app_secret_required")});
+    std::ostringstream captured;
+    std::streambuf *previous = std::cerr.rdbuf(captured.rdbuf());
+    const bool loggedIn = h.client->Login("KEY-0000");
+    std::cerr.rdbuf(previous);
+    Check(!loggedIn && exits->empty() && captured.str().empty(),
+          "login app_secret_required, no callback: false, no exit, nothing on stderr");
+    const auto last = h.client->GetLastFailure();
+    Check(last.has_value() && last->code == "app_secret_required" && last->message == kAppSecretRequiredMessage,
+          "login app_secret_required, no callback: GetLastFailure() has the code and the message");
+  }
+
+  // ValidateLicense: the bare code, one request, nothing reported.
+  {
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    h.Script({Failed(401, "app_secret_required")});
+    const authforge::ValidateLicenseResult result = h.client->ValidateLicense("KEY-0000");
+    Check(!result.valid && result.errorCode == "app_secret_required",
+          "ValidateLicense app_secret_required: errorCode is the bare code (got " + result.errorCode + ")");
+    Check(result.errorMessage == kAppSecretRequiredMessage,
+          "ValidateLicense app_secret_required: errorMessage says what to change (got " + result.errorMessage + ")");
+    Check(h.server->Requests() == 1 && h.Sleeps().empty(), "ValidateLicense app_secret_required: one request");
+    Check(h.recorder->Records().empty() && !h.client->GetLastFailure().has_value(),
+          "ValidateLicense app_secret_required: onFailure not called, no last failure");
+    Check(BodyKeys(h.Bodies().front()) == "appId,licenseKey,hwid,nonce",
+          "ValidateLicense app_secret_required: the request had no appSecret key");
+  }
+
+  // SelfBan before a session throws it.
+  {
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    h.Script({Failed(401, "app_secret_required")});
+    std::string code;
+    std::string what;
+    bool fatal = false;
+    try {
+      h.client->SelfBan("KEY-0000");
+    } catch (const AuthForgeError &error) {
+      code = error.code();
+      what = error.what();
+      fatal = error.isFatal();
+    }
+    Check(code == "app_secret_required" && fatal,
+          "selfban app_secret_required: AuthForgeError(app_secret_required), definitive (got " + code + ")");
+    Check(what == kAppSecretRequiredMessage, "selfban app_secret_required: what() says what to change (got " + what + ")");
+    Check(h.server->Requests() == 1 && h.Sleeps().empty(), "selfban app_secret_required: one request, not retried");
+    Check(h.recorder->Records().empty() && !h.client->GetLastFailure().has_value(),
+          "selfban app_secret_required: onFailure not called");
+  }
+
+  // A renewal answered app_secret_required ends the session with that code,
+  // like hwid_mismatch does, and nothing is sent afterwards.
+  for (const bool online : {true, false}) {
+    const std::string label = online ? "online renew app_secret_required" : "default renew app_secret_required";
+    Harness h(online ? authforge::OnlineHeartbeat::On : authforge::OnlineHeartbeat::Off, true, "");
+    h.UseFakeClock();
+    if (online) {
+      h.SeedFor(3600);
+      h.Script({Failed(401, "session_expired"), Failed(401, "app_secret_required")});
+    } else {
+      h.SeedFor(3600, validateSuccess.payload, validateSuccess.signature);
+      h.clock->Advance(3700, 3700);
+      h.Script({Failed(401, "app_secret_required")});
+    }
+    const Paths wantPaths = online ? Paths{"/auth/heartbeat", "/auth/renew"} : Paths{"/auth/renew"};
+    Check(!Access::Tick(*h.client), label + ": tick stops");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].reason == "heartbeat_failed" && records[0].typed &&
+              records[0].code == "app_secret_required" && !records[0].transient &&
+              records[0].what == kAppSecretRequiredMessage,
+          label + ": heartbeat_failed / app_secret_required, definitive, with the message");
+    const auto last = h.client->GetLastFailure();
+    Check(last.has_value() && last->reason == "heartbeat_failed" && last->code == "app_secret_required" &&
+              last->message == kAppSecretRequiredMessage,
+          label + ": GetLastFailure() has the code and the message");
+    Check(h.server->Paths() == wantPaths && h.Sleeps().empty(), label + ": one renewal, not retried");
+    Check(BodyKeys(h.Bodies().back()) == "appId,licenseKey,hwid,nonce",
+          label + ": the renewal had no appSecret key (got " + h.Bodies().back() + ")");
+    Check(!h.client->IsAuthenticated() && h.client->GetSessionKind() == authforge::SessionKind::None,
+          label + ": session ended");
+    h.clock->Advance(900, 900);
+    Check(Access::Tick(*h.client), label + ": the next tick has nothing to check");
+    Check(h.server->Paths() == wantPaths && h.recorder->Records().size() == 1,
+          label + ": nothing is sent or reported after the session ended");
+  }
+  {
+    // Without onFailure the stderr line prints the code, not the sentence.
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    Access::ClearOnFailure(*h.client);
+    h.UseFakeClock();
+    h.SeedFor(3600);
+    h.Script({Failed(401, "session_expired"), Failed(401, "app_secret_required")});
+    std::ostringstream captured;
+    std::streambuf *previous = std::cerr.rdbuf(captured.rdbuf());
+    const bool keepRunning = Access::Tick(*h.client);
+    std::cerr.rdbuf(previous);
+    Check(!keepRunning && !h.client->IsAuthenticated(), "renew app_secret_required, no callback: session ended");
+    Check(captured.str() == "AuthForge: session ended (app_secret_required)\n",
+          "renew app_secret_required, no callback: stderr prints the code (got \"" + captured.str() + "\")");
+    const auto last = h.client->GetLastFailure();
+    Check(last.has_value() && last->code == "app_secret_required" && last->message == kAppSecretRequiredMessage,
+          "renew app_secret_required, no callback: GetLastFailure() has the code and the message");
+  }
+
+  // A check-in answered with it is the same definitive failure.
+  ExpectTick("check-in app_secret_required", {Failed(401, "app_secret_required")},
+             {"app_secret_required", true, 1, {}, kAppSecretRequiredMessage});
+
+  // Only this code gets a sentence: another definitive code is still bare.
+  {
+    Harness h(authforge::OnlineHeartbeat::On, true, "");
+    h.Script({Failed(401, "invalid_app")});
+    Check(!h.client->Login("KEY-0000"), "invalid_app without an app secret: Login returns false");
+    const auto records = h.recorder->Records();
+    Check(records.size() == 1 && records[0].code == "invalid_app" && records[0].what == "invalid_app",
+          "invalid_app without an app secret: what() == code");
+  }
 }
 
 template <typename Fn>
@@ -715,7 +1033,8 @@ int main(int argc, char **argv) {
   // 1. Classification helper.
   {
     for (const char *code : {"revoked", "expired", "hwid_mismatch", "blocked", "session_expired",
-                             "malformed_request", "app_disabled", "invalid_app", "signature_mismatch"}) {
+                             "malformed_request", "app_disabled", "invalid_app", "app_secret_required",
+                             "signature_mismatch"}) {
       Check(!authforge::IsTransientErrorCode(code), std::string(code) + " is definitive");
       Check(AuthForgeError(code).isFatal(), std::string(code) + " AuthForgeError isFatal");
     }
@@ -1031,6 +1350,11 @@ int main(int argc, char **argv) {
     Check(h.client->IsAuthenticated(), "login success: authenticated");
     Check(h.recorder->Records().empty(), "login success: no callback");
   }
+
+  // 11b. The app secret is optional: a client without one sends no appSecret
+  // key, one with a secret sends it as before, and app_secret_required is a
+  // definitive answer whose message says what to change.
+  TestOptionalAppSecret(validateSuccess);
 
   // 12. The callback may call Logout() and IsAuthenticated() without deadlock.
   for (const bool fatal : {false, true}) {

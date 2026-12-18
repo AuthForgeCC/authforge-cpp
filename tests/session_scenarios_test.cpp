@@ -2,7 +2,8 @@
 //
 // Runs every scenario of session_scenario_vectors.json (generated in the Node
 // SDK, copied unmodified into every SDK repo): login, background checks, lost
-// responses, the clocks and session renewal. Implements the file's
+// responses, the clocks, session renewal and a client without an app secret.
+// Implements the file's
 // `conventions`: a fake AuthForge server on 127.0.0.1 (a real socket, the real
 // libcurl transport) answers with sessions signed by the scenario key, the
 // client's two clocks are test hooks, its timer never starts, and each tick is
@@ -472,6 +473,11 @@ private:
   std::uint64_t successes_ = 0;
 };
 
+// True when the JSON object `body` has the key, whatever its value: a key
+// sent with an empty string or null is present. This is what a request spec's
+// `absent` list is checked with.
+bool BodyHasKey(const JsonNode &body, const std::string &key) { return body.Get(key) != nullptr; }
+
 // The SDK's variables JSON against the expectation (null: none or empty).
 void CheckVariables(const std::string &label, const std::optional<std::string> &json, const JsonNode &expected) {
   JsonNode got;
@@ -516,14 +522,22 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
     return;
   }
 
+  // withoutAppSecret: the client gets no app secret (the empty string is how
+  // this SDK takes "none").
+  const JsonNode *withoutAppSecret = config.Get("withoutAppSecret");
+  const bool noAppSecret = withoutAppSecret != nullptr && withoutAppSecret->boolValue;
+
   auto failures = std::make_shared<std::vector<std::string>>();
+  // what() of each failure the callback received, next to its code.
+  auto failureTexts = std::make_shared<std::vector<std::string>>();
   auto client = std::make_unique<AuthForgeClient>(
-      app.appId, app.appSecret, Str(root, "publicKey"),
+      app.appId, noAppSecret ? std::string() : app.appSecret, Str(root, "publicKey"),
       Member(config, "onlineHeartbeat").boolValue ? authforge::OnlineHeartbeat::On : authforge::OnlineHeartbeat::Off,
       static_cast<int>(Num(config, "heartbeatInterval")), server.BaseUrl(),
-      [failures](const std::string &, const std::exception *exc) {
+      [failures, failureTexts](const std::string &, const std::exception *exc) {
         const auto *error = dynamic_cast<const AuthForgeError *>(exc);
         failures->push_back(error != nullptr ? error->code() : (exc != nullptr ? exc->what() : "?"));
+        failureTexts->push_back(exc != nullptr ? exc->what() : "");
       },
       10, 0, "");
   client->SetAutoRenew(Member(config, "autoRenew").boolValue);
@@ -541,6 +555,7 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
     *serverClock += Num(advance, "server");
     server.Script(Member(step, "responses").array);
     failures->clear();
+    failureTexts->clear();
 
     const std::string action = Str(step, "action");
     bool loggedIn = false;
@@ -602,7 +617,8 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
           }
         }
         for (const JsonNode &absent : Member(want, "absent").array) {
-          Check(body.Get(absent.stringValue) == nullptr, at + ": no " + absent.stringValue);
+          Check(!BodyHasKey(body, absent.stringValue),
+                at + ": no " + absent.stringValue + " key in the body (got " + requests[i].body + ")");
         }
       }
       if (const JsonNode *nonce = body.Get("nonce"); nonce != nullptr) {
@@ -619,6 +635,17 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
         Check(!loggedIn && last.has_value() && last->code == code,
               label + ": login fails with " + code + " (got " + (last.has_value() ? last->code : "no failure") + ")");
         Check(!failures->empty() && failures->back() == code, label + ": the callback received " + code);
+        // message: the failure's text, as GetLastFailure() and what() of the
+        // error the callback received report it, contains this text.
+        if (const JsonNode *message = login->Get("message"); message != nullptr) {
+          const std::string &text = message->stringValue;
+          const std::string recorded = last.has_value() ? last->message : std::string();
+          Check(!text.empty() && recorded.find(text) != std::string::npos,
+                label + ": GetLastFailure()->message contains the expected text (got " + recorded + ")");
+          const std::string received = failureTexts->empty() ? std::string() : failureTexts->back();
+          Check(received.find(text) != std::string::npos,
+                label + ": what() of the callback's error contains the expected text (got " + received + ")");
+        }
       }
     }
     const bool authenticated = Member(expect, "authenticated").boolValue;
@@ -703,13 +730,23 @@ int main(int argc, char **argv) {
     const Signer signer(Str(root, "signingSeed"));
     Check(signer.PublicKey() == Str(root, "publicKey"), "the signing seed gives the file's public key");
     Check(IsoUtc(1900000000) == "2030-03-17T17:46:40.000Z", "ISO 8601 timestamps as in the conventions");
+    // The `absent` check sees a key that is sent with an empty or null value.
+    Check(BodyHasKey(authforge::JsonReader("{\"appId\":\"a\",\"appSecret\":\"\"}").ParseDocument(), "appSecret"),
+          "absent check: an empty appSecret is a key in the body");
+    Check(BodyHasKey(authforge::JsonReader("{\"appId\":\"a\",\"appSecret\":null}").ParseDocument(), "appSecret"),
+          "absent check: a null appSecret is a key in the body");
+    Check(!BodyHasKey(authforge::JsonReader("{\"appId\":\"a\",\"note\":\"appSecret\"}").ParseDocument(), "appSecret"),
+          "absent check: a body without the key has none");
 
     std::size_t count = 0;
+    bool ranNoAppSecret = false;
     for (const JsonNode &scenario : Member(root, "scenarios").array) {
       RunScenario(root, scenario, signer);
+      ranNoAppSecret = ranNoAppSecret || Str(scenario, "name") == "no_app_secret";
       ++count;
     }
-    Check(count == 5, "five scenarios (got " + std::to_string(count) + ")");
+    Check(count == 6, "six scenarios (got " + std::to_string(count) + ")");
+    Check(ranNoAppSecret, "the no_app_secret scenario is in the file");
     std::cout << "ran " << count << " session scenarios\n";
   } catch (const std::exception &exc) {
     std::cerr << "FAIL: exception: " << exc.what() << "\n";
