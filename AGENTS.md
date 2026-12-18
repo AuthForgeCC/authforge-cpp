@@ -57,6 +57,10 @@ int main() {
     // invalid_key, expired, network_error, ... (also passed to onFailure)
     const auto failure = client.GetLastFailure();
     std::cerr << "Login failed: " << (failure ? failure->code : "unknown") << "\n";
+    // The message, when it says more than the code: which rate limit was hit, why the request failed.
+    if (failure && !failure->message.empty() && failure->message != failure->code) {
+      std::cerr << failure->message << "\n";
+    }
     return 1;
   }
 
