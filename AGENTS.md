@@ -35,7 +35,7 @@ int main() {
   // the 4th argument.
   authforge::AuthForgeClient client(
       "YOUR_APP_ID",
-      "YOUR_APP_SECRET", // pass "" if the app does not require the app secret
+      "", // or the app secret, if the app requires it
       "YOUR_PUBLIC_KEY", // required: base64 Ed25519 key from the dashboard
       authforge::OnlineHeartbeat::Off,
       900,
@@ -270,7 +270,7 @@ Thread safety: background `onFailure` calls run on the heartbeat thread with no 
 
 ## Do NOT
 
-- Do not add the app secret to a build whose app does not require it; pass `""`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (dashboard: the app's Settings, General, "App secret requirement") instead of guessing
+- Do not add the app secret to a build whose app does not require it; pass `""`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it; use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it; it is definitive: the app requires its app secret and the client has none; pass the app secret, or the app owner stops requiring it in the dashboard
 - Do not embed the App Secret in air-gapped / `LoginFromFile()` builds; pass `""`; verification only needs app id + public key
