@@ -405,8 +405,9 @@ public:
   /// and then nothing is sent. Sent as appVersion with Login(),
   /// ValidateLicense(), a renewal and ActivateOffline(), and recorded in the
   /// app's auth log; AuthForge decides nothing from it. Up to 64 characters:
-  /// letters, digits, spaces and . _ + - ( ); the server ignores a value of
-  /// another form. Call before Login(); "" clears it.
+  /// ASCII letters, digits, spaces and . _ + - ( ), starting with a letter or
+  /// a digit; the server ignores a value of another form. Call before
+  /// Login(); "" clears it.
   void SetAppVersion(const std::string &version);
 
   /// The last failure reported with a reason (login_failed, heartbeat_failed,

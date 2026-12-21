@@ -4,7 +4,7 @@
 
 ### Added
 
-- **`SetAppVersion()`**: gives the client the version of your own app, for example `2.4.1`. Call it before `Login()`. It is sent as `appVersion` with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. An app that does not use it sends exactly what it sent before.
+- **`SetAppVersion()`**: gives the client the version of your own app, for example `2.4.1`. Call it before `Login()`. It is sent as `appVersion` with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. An app that does not use it sends exactly what it sent before.
 
 ### Fixes
 
