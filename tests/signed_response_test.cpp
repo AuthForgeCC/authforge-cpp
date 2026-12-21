@@ -672,6 +672,94 @@ void TestUpdatesUntil(const Signer &signer) {
   s.client->Logout();
   Check(!s.client->GetUpdatesUntil().has_value(), "update window: cleared by logout");
 }
+
+std::string Shown(const std::optional<int> &value) { return value.has_value() ? std::to_string(*value) : "<none>"; }
+
+// What ValidateLicense() reports from the signed payload is the payload's own
+// member, never a variable, a label or a device ID that carries the member's
+// name, wherever it stands in the payload.
+void TestValidateFieldsAreTheSignedMembers(const Signer &signer) {
+  const std::string bound = Bound(Quoted(kHwid), Quoted(kLicenseKey));
+  const std::string fields = ",\"sessionExpiresAt\":\"2030-03-17T17:46:40.000Z\",\"licenseExpiresAt\":"
+                             "\"2032-01-01T00:00:00.000Z\",\"maxHwidSlots\":3,\"hwidCount\":2,"
+                             "\"licenseLabel\":\"Studio seat\"";
+  // Seller variables named like the five members, with values of their own.
+  const std::string decoys = "{\"sessionExpiresAt\":\"decoy\",\"licenseExpiresAt\":\"decoy\",\"maxHwidSlots\":77,"
+                             "\"hwidCount\":78,\"licenseLabel\":\"decoy\"}";
+  // Text values that are a member's name, each followed by another member.
+  const std::string names = "{\"a\":\"sessionExpiresAt\",\"b\":\"licenseExpiresAt\",\"c\":\"maxHwidSlots\","
+                            "\"d\":\"hwidCount\",\"e\":\"licenseLabel\",\"f\":\"licenseVariables\",\"g\":79}";
+
+  const auto validate = [&](const std::string &members, const std::string &leading) {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.login.token", bound + members, leading)));
+    return s.client->ValidateLicense(kLicenseKey);
+  };
+
+  for (const auto &[where, members, leading] : std::vector<std::array<std::string, 3>>{
+           {"no variables", fields, ""},
+           {"app variables first", fields, "\"appVariables\":" + decoys + ","},
+           {"license variables first", fields, "\"licenseVariables\":" + decoys + ","},
+           {"values that are names first", fields, "\"appVariables\":" + names + ","},
+           {"variables last", fields + ",\"appVariables\":" + decoys + ",\"licenseVariables\":" + decoys, ""},
+       }) {
+    const std::string label = "signed members, " + where;
+    const authforge::ValidateLicenseResult v = validate(members, leading);
+    Check(v.valid, label + ": valid (got " + v.errorCode + ")");
+    Check(Shown(v.sessionExpiresAt) == "2030-03-17T17:46:40.000Z",
+          label + ": sessionExpiresAt (got " + Shown(v.sessionExpiresAt) + ")");
+    Check(v.licenseExpirationKnown && v.licenseExpiresAt == "2032-01-01T00:00:00.000Z",
+          label + ": licenseExpiresAt (got " + v.licenseExpiresAt + ")");
+    Check(v.maxHwidSlots == std::optional<int>(3), label + ": maxHwidSlots (got " + Shown(v.maxHwidSlots) + ")");
+    Check(v.hwidCount == std::optional<int>(2), label + ": hwidCount (got " + Shown(v.hwidCount) + ")");
+    Check(Shown(v.licenseLabel) == "Studio seat", label + ": licenseLabel (got " + Shown(v.licenseLabel) + ")");
+  }
+
+  // Members the payload does not have are not taken from a variable. The
+  // server leaves licenseLabel out for a license without a label, so this
+  // one needs no unusual order.
+  for (const std::string &variables : {decoys, names}) {
+    const authforge::ValidateLicenseResult v =
+        validate(",\"appVariables\":" + variables + ",\"licenseVariables\":" + variables, "");
+    const std::string label = "signed members, absent ones";
+    Check(v.valid, label + ": valid (got " + v.errorCode + ")");
+    Check(!v.sessionExpiresAt.has_value(), label + ": no sessionExpiresAt (got " + Shown(v.sessionExpiresAt) + ")");
+    Check(!v.licenseExpirationKnown && v.licenseExpiresAt.empty(),
+          label + ": no licenseExpiresAt (got " + v.licenseExpiresAt + ")");
+    Check(!v.maxHwidSlots.has_value(), label + ": no maxHwidSlots (got " + Shown(v.maxHwidSlots) + ")");
+    Check(!v.hwidCount.has_value(), label + ": no hwidCount (got " + Shown(v.hwidCount) + ")");
+    Check(!v.licenseLabel.has_value(), label + ": no licenseLabel (got " + Shown(v.licenseLabel) + ")");
+  }
+
+  // A lifetime license: known, without a date. A null is not a text.
+  {
+    const authforge::ValidateLicenseResult v = validate(
+        ",\"licenseExpiresAt\":null,\"sessionExpiresAt\":null,\"licenseLabel\":null,\"maxHwidSlots\":null", "");
+    Check(v.valid && v.licenseExpirationKnown && v.licenseExpiresAt.empty(),
+          "signed members: a null licenseExpiresAt is a lifetime license");
+    Check(!v.sessionExpiresAt.has_value() && !v.licenseLabel.has_value() && !v.maxHwidSlots.has_value(),
+          "signed members: null is no value (got " + Shown(v.sessionExpiresAt) + ", " + Shown(v.licenseLabel) + ", " +
+              Shown(v.maxHwidSlots) + ")");
+  }
+
+  // The variables themselves: a text that is the name of a variable map, or a
+  // device ID that is, does not hide the map.
+  {
+    const std::string licenseVars = "{\"plan\":\"gold\"}";
+    const std::string appVars = "{\"next\":\"licenseVariables\",\"tier\":\"pro\"}";
+    Session s(signer, "appVariables");
+    s.Reply(signer.Respond(Payload("session.login.token", Bound(Quoted("appVariables"), Quoted(kLicenseKey)) +
+                                                              ",\"appVariables\":" + appVars +
+                                                              ",\"licenseVariables\":" + licenseVars)));
+    const authforge::ValidateLicenseResult v = s.client->ValidateLicense(kLicenseKey);
+    Check(v.appVariablesJson == appVars && v.licenseVariablesJson == licenseVars,
+          "signed members: ValidateLicense variables (got " + v.appVariablesJson + " and " + v.licenseVariablesJson + ")");
+    Check(s.client->Login(kLicenseKey), "signed members: Login succeeds");
+    Check(Shown(s.client->GetAppVariablesJson()) == appVars && Shown(s.client->GetLicenseVariablesJson()) == licenseVars,
+          "signed members: the client's variables (got " + Shown(s.client->GetAppVariablesJson()) + " and " +
+              Shown(s.client->GetLicenseVariablesJson()) + ")");
+  }
+}
 } // namespace
 
 int main() {
@@ -683,6 +771,7 @@ int main() {
 
   TestVariablesSurviveCheckIns(signer);
   TestUpdatesUntil(signer);
+  TestValidateFieldsAreTheSignedMembers(signer);
   TestResponseBinding(signer);
   TestSignedLifetime(signer);
   TestSelfBanThrows(signer);

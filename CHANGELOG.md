@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **`ValidateLicense()` reports the license's own fields, never a variable of the same name.** `sessionExpiresAt`, `licenseExpiresAt`, `maxHwidSlots`, `hwidCount` and `licenseLabel` in the result were found by searching the signed payload for the field's name, so an app or license variable with one of these names could be reported in its place. With the server's field order that happened for `licenseLabel`: a license without a label and a variable called `licenseLabel` gave the variable's value as the label. The result now holds the payload's own members only; a field the payload does not have, or has as `null`, is absent (a `null` `licenseExpiresAt` is still a lifetime license).
+- `GetAppVariablesJson()`, `GetLicenseVariablesJson()` and the variables in a `ValidateLicense()` result are read the same way. A text in the payload that reads exactly `appVariables` or `licenseVariables`, such as the value of another variable, could hide the variables.
+- The payload is signed, so none of this let anyone forge a value.
+
 ## 3.1.0
 
 ### Added

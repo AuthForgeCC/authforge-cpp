@@ -128,59 +128,6 @@ bool IsLoopbackHttpUrl(const std::string &url) {
   return host == "127.0.0.1" || host == "::1" || host == "localhost";
 }
 
-std::optional<std::string> ExtractTopLevelObject(const std::string &json, const std::string &key) {
-  const std::string needle = "\"" + key + "\"";
-  const std::size_t keyPos = json.find(needle);
-  if (keyPos == std::string::npos) {
-    return std::nullopt;
-  }
-  std::size_t pos = json.find(':', keyPos + needle.size());
-  if (pos == std::string::npos) {
-    return std::nullopt;
-  }
-  ++pos;
-  while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos])) != 0) {
-    ++pos;
-  }
-  if (pos >= json.size() || json[pos] != '{') {
-    return std::nullopt;
-  }
-
-  std::size_t end = pos;
-  int depth = 0;
-  bool inString = false;
-  bool escaping = false;
-  for (; end < json.size(); ++end) {
-    const char c = json[end];
-    if (inString) {
-      if (escaping) {
-        escaping = false;
-      } else if (c == '\\') {
-        escaping = true;
-      } else if (c == '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (c == '"') {
-      inString = true;
-      continue;
-    }
-    if (c == '{') {
-      ++depth;
-      continue;
-    }
-    if (c == '}') {
-      --depth;
-      if (depth == 0) {
-        return json.substr(pos, (end - pos) + 1);
-      }
-    }
-  }
-
-  return std::nullopt;
-}
-
 bool IsJsonWhitespace(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
@@ -423,6 +370,43 @@ JsonMemberState ReadTopLevelJsonMember(const std::string &json, const std::strin
   }
 }
 
+// The next three read one direct member of a signed payload. A variable, a
+// label or a device ID that carries the member's name is never taken for it.
+
+// A non-empty JSON string, decoded.
+std::optional<std::string> TopLevelText(const std::string &json, const std::string &key) {
+  std::string value;
+  if (ReadTopLevelJsonMember(json, key, value) == JsonMemberState::String && !value.empty()) {
+    return value;
+  }
+  return std::nullopt;
+}
+
+// A whole number, also one written as a string.
+std::optional<long long> TopLevelInt(const std::string &json, const std::string &key) {
+  std::string text;
+  const JsonMemberState state = ReadTopLevelJsonMember(json, key, text);
+  if (state != JsonMemberState::String && state != JsonMemberState::NotString) {
+    return std::nullopt;
+  }
+  try {
+    std::size_t idx = 0;
+    const long long parsed = std::stoll(text, &idx, 10);
+    return idx == text.size() ? std::optional<long long>(parsed) : std::nullopt;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+// A JSON object, as its JSON text.
+std::optional<std::string> TopLevelObject(const std::string &json, const std::string &key) {
+  std::string text;
+  if (ReadTopLevelJsonMember(json, key, text) == JsonMemberState::NotString && text.front() == '{') {
+    return text;
+  }
+  return std::nullopt;
+}
+
 // The `updatesUntil` of a signed payload (a login, renewal or check-in answer,
 // or an offline license file): the end of the license's update window as the
 // server signed it, an ISO 8601 string. std::nullopt when the license has no
@@ -430,11 +414,7 @@ JsonMemberState ReadTopLevelJsonMember(const std::string &json, const std::strin
 // as. The SDK reports it and decides nothing from it: a license whose window
 // has ended logs in like any other.
 std::optional<std::string> UpdatesUntilFrom(const std::string &payloadJson) {
-  std::string value;
-  if (ReadTopLevelJsonMember(payloadJson, "updatesUntil", value) == JsonMemberState::String && !value.empty()) {
-    return value;
-  }
-  return std::nullopt;
+  return TopLevelText(payloadJson, "updatesUntil");
 }
 
 // True unless the signed payload names a different value for `key` than the
@@ -1490,39 +1470,29 @@ void AuthForgeClient::ApplySignedResponse(
       validateOnlyOut->keyId = *keyIdOpt;
     }
     validateOnlyOut->appVariablesJson.clear();
-    if (const std::optional<std::string> appVars = ExtractTopLevelObject(payloadJson, "appVariables"); appVars.has_value()) {
+    if (const std::optional<std::string> appVars = TopLevelObject(payloadJson, "appVariables"); appVars.has_value()) {
       validateOnlyOut->appVariablesJson = *appVars;
     }
     validateOnlyOut->licenseVariablesJson.clear();
-    if (const std::optional<std::string> licenseVars = ExtractTopLevelObject(payloadJson, "licenseVariables"); licenseVars.has_value()) {
+    if (const std::optional<std::string> licenseVars = TopLevelObject(payloadJson, "licenseVariables"); licenseVars.has_value()) {
       validateOnlyOut->licenseVariablesJson = *licenseVars;
     }
-    validateOnlyOut->sessionExpiresAt.reset();
-    if (const std::optional<std::string> sea = ExtractJsonString(payloadJson, "sessionExpiresAt"); sea.has_value() && !sea->empty()) {
-      validateOnlyOut->sessionExpiresAt = *sea;
-    }
-    validateOnlyOut->licenseExpirationKnown = false;
-    validateOnlyOut->licenseExpiresAt.clear();
-    JsonValue le;
-    if (ExtractJsonValue(payloadJson, "licenseExpiresAt", le) && le.exists) {
-      validateOnlyOut->licenseExpirationKnown = true;
-      if (le.isString) {
-        validateOnlyOut->licenseExpiresAt = le.value;
-      }
-    }
+    validateOnlyOut->sessionExpiresAt = TopLevelText(payloadJson, "sessionExpiresAt");
+    // null is a lifetime license; the member is absent only from old servers.
+    std::string licenseExpiresAt;
+    const JsonMemberState expiry = ReadTopLevelJsonMember(payloadJson, "licenseExpiresAt", licenseExpiresAt);
+    validateOnlyOut->licenseExpirationKnown = expiry == JsonMemberState::String || expiry == JsonMemberState::NotString;
+    validateOnlyOut->licenseExpiresAt = expiry == JsonMemberState::String ? licenseExpiresAt : std::string();
     validateOnlyOut->updatesUntil = UpdatesUntilFrom(payloadJson);
     validateOnlyOut->maxHwidSlots.reset();
-    if (const std::optional<long long> mh = ExtractJsonInt(payloadJson, "maxHwidSlots"); mh.has_value()) {
+    if (const std::optional<long long> mh = TopLevelInt(payloadJson, "maxHwidSlots"); mh.has_value()) {
       validateOnlyOut->maxHwidSlots = static_cast<int>(*mh);
     }
     validateOnlyOut->hwidCount.reset();
-    if (const std::optional<long long> hc = ExtractJsonInt(payloadJson, "hwidCount"); hc.has_value()) {
+    if (const std::optional<long long> hc = TopLevelInt(payloadJson, "hwidCount"); hc.has_value()) {
       validateOnlyOut->hwidCount = static_cast<int>(*hc);
     }
-    validateOnlyOut->licenseLabel.reset();
-    if (const std::optional<std::string> ll = ExtractJsonString(payloadJson, "licenseLabel"); ll.has_value() && !ll->empty()) {
-      validateOnlyOut->licenseLabel = *ll;
-    }
+    validateOnlyOut->licenseLabel = TopLevelText(payloadJson, "licenseLabel");
   }
 
   if (!persistToSession) {
@@ -1556,12 +1526,12 @@ void AuthForgeClient::ApplySignedResponse(
     // server sends none). A check-in payload carries no variables, so the
     // stored ones stay unless it does bring replacements.
     const bool activation = context != SigningContext::Heartbeat;
-    if (const std::optional<std::string> appVars = ExtractTopLevelObject(payloadJson, "appVariables"); appVars.has_value()) {
+    if (const std::optional<std::string> appVars = TopLevelObject(payloadJson, "appVariables"); appVars.has_value()) {
       appVariablesJson_ = *appVars;
     } else if (activation) {
       appVariablesJson_.clear();
     }
-    if (const std::optional<std::string> licenseVars = ExtractTopLevelObject(payloadJson, "licenseVariables"); licenseVars.has_value()) {
+    if (const std::optional<std::string> licenseVars = TopLevelObject(payloadJson, "licenseVariables"); licenseVars.has_value()) {
       licenseVariablesJson_ = *licenseVars;
     } else if (activation) {
       licenseVariablesJson_.clear();
