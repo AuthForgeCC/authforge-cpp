@@ -1390,6 +1390,21 @@ int main(int argc, char **argv) {
     h.Script({Http(500, "<html>oops</html>")});
     Check(h.client->ValidateLicense("KEY-0000").errorCode == "http_error_500", "ValidateLicense non-JSON 500");
   }
+  // A request that reached no server: errorCode is the code, errorMessage
+  // what the connection reported.
+  for (const bool timedOut : {false, true}) {
+    const std::string code = timedOut ? "timeout" : "network_error";
+    Harness h;
+    h.Script({TransportDown(timedOut)});
+    const authforge::ValidateLicenseResult result = h.client->ValidateLicense("KEY-0000");
+    Check(!result.valid && result.errorCode == code,
+          "ValidateLicense " + code + ": errorCode is the code (got " + result.errorCode + ")");
+    Check(result.errorMessage.rfind("url_error: ", 0) == 0 && result.errorMessage.size() > 11,
+          "ValidateLicense " + code + ": errorMessage says what happened (got " + result.errorMessage + ")");
+    Check(authforge::IsTransientErrorCode(result.errorCode), "ValidateLicense " + code + ": transient");
+    Check(h.server->Requests() == 2 && h.Sleeps() == std::vector<int>{2}, "ValidateLicense " + code + ": one retry");
+    Check(h.recorder->Records().empty(), "ValidateLicense " + code + ": onFailure is not called");
+  }
   {
     Harness h;
     Access::SetNonce(*h.client, "nonce-validate-001");

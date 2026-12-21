@@ -1100,20 +1100,19 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
     ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Validate, false, &result);
     return result;
   } catch (const AuthForgeError &exc) {
-    // A response bound to another device or license, a rate limit the server
-    // explained, and an app that requires the app secret this client does
-    // not have, say more in the message; errorCode stays the bare code so
-    // callers can match on it.
+    // The message can say more than the code (what the connection reported,
+    // which rate limit was hit); errorCode is the bare code so callers can
+    // match on it.
     result.valid = false;
-    const bool bareCode = exc.code() == "signature_mismatch" || exc.code() == "rate_limited" ||
-                          exc.code() == "app_secret_required";
-    result.errorCode = bareCode ? exc.code() : std::string(exc.what());
+    result.errorCode = exc.code();
     result.errorMessage = exc.what();
     return result;
   } catch (const std::exception &exc) {
+    // The text is a code when the SDK's own decoding threw (invalid_base64),
+    // and a sentence when the standard library did.
     result.valid = false;
-    result.errorCode = exc.what();
-    result.errorMessage = result.errorCode;
+    result.errorMessage = exc.what();
+    result.errorCode = IsErrorCodeToken(result.errorMessage) ? result.errorMessage : "unknown_error";
     return result;
   } catch (...) {
     result.valid = false;

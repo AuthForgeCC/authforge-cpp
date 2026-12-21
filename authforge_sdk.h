@@ -82,6 +82,9 @@ struct AuthForgeFailure {
 
 struct ValidateLicenseResult {
   bool valid = false;
+  /// When `valid` is false, the server's error code (revoked, ...) or the
+  /// SDK's own (network_error, timeout, nonce_mismatch, ...), never a
+  /// sentence. Empty when `valid` is true.
   std::string errorCode;
   std::string sessionToken;
   long long expiresIn = 0;
@@ -104,8 +107,9 @@ struct ValidateLicenseResult {
   /// The same text as `errorCode` except where the error says more than its
   /// code: a rate_limited answer that names the limit ("rate_limited: this
   /// license was checked more than 20 times in the last minute; retry in 37
-  /// seconds") and a signature_mismatch for another device or license. Show
-  /// it; match on `errorCode`. Empty when `valid` is true.
+  /// seconds"), a signature_mismatch for another device or license, and a
+  /// network failure ("url_error: ..." with what the connection reported).
+  /// Show it; match on `errorCode`. Empty when `valid` is true.
   std::string errorMessage;
 };
 
