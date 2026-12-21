@@ -107,9 +107,11 @@ struct ValidateLicenseResult {
   /// The same text as `errorCode` except where the error says more than its
   /// code: a rate_limited answer that names the limit ("rate_limited: this
   /// license was checked more than 20 times in the last minute; retry in 37
-  /// seconds"), a signature_mismatch for another device or license, and a
-  /// network failure ("url_error: ..." with what the connection reported).
-  /// Show it; match on `errorCode`. Empty when `valid` is true.
+  /// seconds"), app_secret_required (which adds what to change), a
+  /// signature_mismatch for another device or license, a network failure
+  /// ("url_error: ..." with what the connection reported), and unknown_error
+  /// (the text of an exception that is not the SDK's). Show it; match on
+  /// `errorCode`. Empty when `valid` is true.
   std::string errorMessage;
 };
 

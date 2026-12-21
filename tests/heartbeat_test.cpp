@@ -1390,7 +1390,7 @@ int main(int argc, char **argv) {
     h.Script({Http(500, "<html>oops</html>")});
     Check(h.client->ValidateLicense("KEY-0000").errorCode == "http_error_500", "ValidateLicense non-JSON 500");
   }
-  // A request that reached no server: errorCode is the code, errorMessage
+  // A request that got no answer: errorCode is the code, errorMessage
   // what the connection reported.
   for (const bool timedOut : {false, true}) {
     const std::string code = timedOut ? "timeout" : "network_error";
