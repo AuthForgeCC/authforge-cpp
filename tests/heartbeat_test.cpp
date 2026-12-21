@@ -412,6 +412,54 @@ std::string BodyKeys(const std::string &body) {
   }
 }
 
+// The app's own version: the last member of the bodies of Login,
+// ValidateLicense, a renewal and ActivateOffline, and nowhere else. Without
+// one, TestOptionalAppSecret pins the bodies byte for byte.
+void TestAppVersion(const Vector &validateSuccess) {
+  const std::string nonce = "nonce-validate-001";
+  const std::string key = "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
+                          "\"hwid\":\"hwid-test\",\"nonce\":\"" + nonce + "\"";
+  struct Case {
+    std::string version;
+    std::string member;
+  };
+  for (const Case &c : {Case{"  2.4.1-beta.2+build.7 ", ",\"appVersion\":\"2.4.1-beta.2+build.7\""},
+                        Case{"a\"b\\c", ",\"appVersion\":\"a\\\"b\\\\c\""}, Case{"", ""}, Case{"   ", ""}}) {
+    for (const int ttl : {0, 7200}) {
+      const std::string label = "app version \"" + c.version + "\", ttl " + std::to_string(ttl);
+      Harness h(authforge::OnlineHeartbeat::On, true, "secret-test", ttl);
+      Access::SetNonce(*h.client, nonce);
+      h.client->SetAppVersion(c.version);
+      h.Script({Signed(validateSuccess), Signed(validateSuccess), Failed(401, "session_expired"), Signed(validateSuccess),
+                Failed(401, "invalid_key"), Http(200, "{\"status\":\"ok\"}")});
+      Check(h.client->Login("KEY-0000"), label + ": Login succeeds");
+      Check(h.client->ValidateLicense("KEY-0000").valid, label + ": ValidateLicense succeeds");
+      Check(Access::Tick(*h.client) && h.client->IsAuthenticated(), label + ": the renewal succeeds");
+      try {
+        h.client->ActivateOffline("KEY-0000");
+        Check(false, label + ": ActivateOffline is refused");
+      } catch (const AuthForgeError &error) {
+        Check(error.code() == "invalid_key", label + ": ActivateOffline is refused (got " + error.code() + ")");
+      }
+      h.client->Logout();
+      Check(h.client->SelfBan("KEY-0000"), label + ": SelfBan succeeds");
+
+      const auto bodies = h.Bodies();
+      if (bodies.size() != 6) {
+        Check(false, label + ": six requests (got " + std::to_string(bodies.size()) + ")");
+        continue;
+      }
+      const std::string session = key + (ttl > 0 ? ",\"ttlSeconds\":7200" : "") + c.member + "}";
+      Check(bodies[0] == session, label + ": Login body (got " + bodies[0] + ")");
+      Check(bodies[1] == session, label + ": ValidateLicense body (got " + bodies[1] + ")");
+      Check(bodies[3] == session, label + ": renewal body (got " + bodies[3] + ")");
+      Check(bodies[4] == key + c.member + "}", label + ": ActivateOffline body (got " + bodies[4] + ")");
+      Check(bodies[2].find("appVersion") == std::string::npos, label + ": not in a check-in (got " + bodies[2] + ")");
+      Check(bodies[5].find("appVersion") == std::string::npos, label + ": not in a self-ban (got " + bodies[5] + ")");
+    }
+  }
+}
+
 // The app secret is optional. A client created with "" (the one way this SDK
 // takes "no secret") makes every online call and sends no appSecret key; a
 // client with a secret sends exactly the bodies it sent before. An app that
@@ -1355,6 +1403,7 @@ int main(int argc, char **argv) {
   // key, one with a secret sends it as before, and app_secret_required is a
   // definitive answer whose message says what to change.
   TestOptionalAppSecret(validateSuccess);
+  TestAppVersion(validateSuccess);
 
   // 12. The callback may call Logout() and IsAuthenticated() without deadlock.
   for (const bool fatal : {false, true}) {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`SetAppVersion()`**: gives the client the version of your own app, for example `2.4.1`. Call it before `Login()`. It is sent as `appVersion` with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: letters, digits, spaces and `. _ + - ( )`; the server ignores a value of another form. An app that does not use it sends exactly what it sent before.
+
 ### Fixes
 
 - **`ValidateLicense()` reports the license's own fields, never a variable of the same name.** `sessionExpiresAt`, `licenseExpiresAt`, `maxHwidSlots`, `hwidCount` and `licenseLabel` in the result were found by searching the signed payload for the field's name, so an app or license variable with one of these names could be reported in its place. With the server's field order that happened for `licenseLabel`: a license without a label and a variable called `licenseLabel` gave the variable's value as the label. These five now come from the payload's own members only; one the payload does not have, or has as `null`, is absent (a `null` `licenseExpiresAt` is still a lifetime license). A control character in a label is now the character itself; it was reported as `?`.

@@ -881,7 +881,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
     // Same HWID and nonce generator as Login, and the app secret only when
     // the client has one; PostJson applies the same base URL, timeout and
     // retry policy (rate_limited with a fresh nonce, one network retry).
-    const std::string body = BuildLicenseKeyBody(licenseKey, nonce_());
+    const std::string body = WithAppVersion(BuildLicenseKeyBody(licenseKey, nonce_()));
     const std::string response = PostJson("/auth/offline/activate", body);
 
     JsonValue status;

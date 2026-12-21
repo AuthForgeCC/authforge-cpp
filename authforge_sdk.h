@@ -401,6 +401,14 @@ public:
   /// exits.
   void SetExitOnFailure(bool enabled) noexcept;
 
+  /// The version of your own app, for example "2.4.1". Not set by default,
+  /// and then nothing is sent. Sent as appVersion with Login(),
+  /// ValidateLicense(), a renewal and ActivateOffline(), and recorded in the
+  /// app's auth log; AuthForge decides nothing from it. Up to 64 characters:
+  /// letters, digits, spaces and . _ + - ( ); the server ignores a value of
+  /// another form. Call before Login(); "" clears it.
+  void SetAppVersion(const std::string &version);
+
   /// The last failure reported with a reason (login_failed, heartbeat_failed,
   /// offline_login_failed), recorded before onFailure runs, with or without a
   /// callback. Lets an app without onFailure learn why Login() returned
@@ -611,6 +619,7 @@ private:
   /// empty), licenseKey, hwid, nonce.
   std::string BuildLicenseKeyBody(const std::string &licenseKey, const std::string &nonce) const;
   std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const;
+  std::string WithAppVersion(std::string body) const;
   void ValidateAndStore(const std::string &licenseKey);
   void ApplySignedResponse(
       const std::string &responseJson,
@@ -721,6 +730,8 @@ private:
   int ttlSeconds_;
   std::atomic<bool> autoRenew_{true};
   std::atomic<bool> exitOnFailure_{false};
+  // The app's own version, "" when the app did not give one. Guarded by lock_.
+  std::string appVersion_;
 
   std::function<HttpResponse(const std::string &url, const std::string &body, long timeoutSeconds)> transport_;
   std::function<void(std::chrono::seconds)> sleep_;

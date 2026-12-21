@@ -879,6 +879,11 @@ void AuthForgeClient::SetExitOnFailure(bool enabled) noexcept {
   exitOnFailure_ = enabled;
 }
 
+void AuthForgeClient::SetAppVersion(const std::string &version) {
+  std::lock_guard<std::mutex> guard(lock_);
+  appVersion_ = Trim(version);
+}
+
 std::optional<AuthForgeFailure> AuthForgeClient::GetLastFailure() const {
   std::lock_guard<std::mutex> guard(lock_);
   return lastFailure_;
@@ -1354,6 +1359,21 @@ std::string AuthForgeClient::BuildValidateBody(const std::string &licenseKey, co
   if (ttlSeconds_ > 0 && body.size() >= 2 && body.back() == '}') {
     body.pop_back();
     body += ",\"ttlSeconds\":" + std::to_string(ttlSeconds_) + "}";
+  }
+  return WithAppVersion(std::move(body));
+}
+
+// Adds appVersion as the last member of a request body when the app gave its
+// version; otherwise the body is returned as it is.
+std::string AuthForgeClient::WithAppVersion(std::string body) const {
+  std::string version;
+  {
+    std::lock_guard<std::mutex> guard(lock_);
+    version = appVersion_;
+  }
+  if (!version.empty() && body.size() >= 2 && body.back() == '}') {
+    body.back() = ',';
+    body += BuildJsonBody({{"appVersion", version}}).substr(1);
   }
   return body;
 }
