@@ -457,8 +457,9 @@ public:
   /// starts, for example in its per-user data folder. The SDK creates the file
   /// and its folder when the first such message is delivered; it holds the ids
   /// of the messages and nothing else. A file the SDK did not write is never
-  /// overwritten. Without this call, or with "", the SDK writes no file. Call
-  /// before Login().
+  /// overwritten. The path is in the system's code page, as for
+  /// LoginFromFile(). Without this call, or with "", the SDK writes no file.
+  /// Call before Login().
   void SetMessageStatePath(const std::string &path);
 
   /// The last failure reported with a reason (login_failed, heartbeat_failed,
@@ -706,6 +707,7 @@ private:
   /// Replaces the file at `path` with `contents`: a temp file next to it and
   /// one rename. Throws AuthForgeError "file_write_failed".
   static void ReplaceFileAt(const std::string &path, const std::string &contents);
+  static void RecordShownMessage(const std::string &path, const std::string &id);
   void ValidateAndStore(const std::string &licenseKey);
   void ApplySignedResponse(
       const std::string &responseJson,

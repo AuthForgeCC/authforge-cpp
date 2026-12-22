@@ -537,6 +537,11 @@ std::optional<std::array<long, 4>> VersionNumbers(const std::string &version) {
 // How many delivered show-once messages the state file remembers.
 constexpr std::size_t kMessageStateLimit = 500;
 
+// The message state file is not one the SDK wrote.
+struct NotMessageState : std::runtime_error {
+  NotMessageState() : std::runtime_error("not an AuthForge message state file") {}
+};
+
 // The ids in the message state file; none when there is no file yet. Throws
 // when it cannot be read or is not a file the SDK wrote, so that another file
 // is never overwritten.
@@ -562,7 +567,7 @@ std::vector<std::string> ReadMessageState(const std::string &path) {
   }
   const std::optional<std::vector<std::string>> shown = TopLevelArray(content, "shownMessages");
   if (!shown.has_value()) {
-    throw std::runtime_error("not an AuthForge message state file");
+    throw NotMessageState();
   }
   std::vector<std::string> ids;
   for (const std::string &element : *shown) {
@@ -580,6 +585,22 @@ std::vector<std::string> ReadMessageState(const std::string &path) {
 std::mutex &MessageStateMutex() {
   static std::mutex mutex;
   return mutex;
+}
+
+// Reads or writes the state file. Windows refuses access to a file that
+// another copy of the app is replacing, so a failure is tried again for a
+// tenth of a second; no longer once the file was reported unusable.
+template <typename Action> auto TryMessageState(const std::atomic<bool> &warned, const Action &action) {
+  for (int left = warned ? 0 : 4; left > 0; --left) {
+    try {
+      return action();
+    } catch (const NotMessageState &) {
+      throw;
+    } catch (const std::exception &) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+  }
+  return action();
 }
 
 // Says that show-once messages cannot be remembered, once per client (`warned`
@@ -2136,6 +2157,25 @@ std::vector<AppMessage> AuthForgeClient::CurrentMessagesLocked() const {
   return current;
 }
 
+// Adds an id to the message state file. It is read again before and after,
+// because another client or another copy of the app may be writing to it too.
+void AuthForgeClient::RecordShownMessage(const std::string &path, const std::string &id) {
+  std::lock_guard<std::mutex> guard(MessageStateMutex());
+  for (int i = 0; i < 3; ++i) {
+    std::vector<std::string> shown = ReadMessageState(path);
+    if (std::find(shown.begin(), shown.end(), id) != shown.end()) {
+      return;
+    }
+    shown.push_back(id);
+    const std::size_t first = shown.size() > kMessageStateLimit ? shown.size() - kMessageStateLimit : 0;
+    std::string text = "{\"shownMessages\":[";
+    for (std::size_t n = first; n < shown.size(); ++n) {
+      text += (n == first ? "\"" : ",\"") + EscapeJsonString(shown[n]) + "\"";
+    }
+    ReplaceFileAt(path, text + "]}\n");
+  }
+}
+
 // Runs after a login, a renewal, a check-in or an offline file was accepted,
 // with no lock held. A message is delivered once per client, by its id, so an
 // edited one is not delivered again. A show-once message is also skipped when
@@ -2173,7 +2213,8 @@ void AuthForgeClient::DeliverMessages() noexcept {
       bool remember = message.showOnce && !statePath.empty();
       if (remember) {
         try {
-          const std::vector<std::string> shown = ReadMessageState(statePath);
+          const std::vector<std::string> shown =
+              TryMessageState(delivery->stateWarned, [&] { return ReadMessageState(statePath); });
           if (std::find(shown.begin(), shown.end(), message.id) != shown.end()) {
             continue;
           }
@@ -2195,18 +2236,7 @@ void AuthForgeClient::DeliverMessages() noexcept {
         continue;
       }
       try {
-        // Read again: another client or another copy of the app may have
-        // written to it.
-        std::lock_guard<std::mutex> guard(MessageStateMutex());
-        std::vector<std::string> shown = ReadMessageState(statePath);
-        shown.erase(std::remove(shown.begin(), shown.end(), message.id), shown.end());
-        shown.push_back(message.id);
-        const std::size_t first = shown.size() > kMessageStateLimit ? shown.size() - kMessageStateLimit : 0;
-        std::string text = "{\"shownMessages\":[";
-        for (std::size_t i = first; i < shown.size(); ++i) {
-          text += (i == first ? "\"" : ",\"") + EscapeJsonString(shown[i]) + "\"";
-        }
-        ReplaceFileAt(statePath, text + "]}\n");
+        TryMessageState(delivery->stateWarned, [&] { RecordShownMessage(statePath, message.id); });
       } catch (const std::exception &error) {
         WarnMessageState(delivery->stateWarned, statePath, error);
       }

@@ -265,10 +265,15 @@ void VectorCases(const JsonNode &vectors) {
       answers.push_back(Member(c, "response").raw);
     }
     auto client = VectorClient(vectors, answers, wall);
-    int received = 0;
-    client->SetOnMessage([&received](const AppMessage &) { ++received; });
+    std::vector<std::string> received;
+    client->SetOnMessage([&received](const AppMessage &m) { received.push_back(m.id); });
     if (surface == "offline-file") {
       Check(client->LoginFromFile(Str(c, "file")), id + ": offline login");
+      auto second = VectorClient(vectors, {R"({"status":"success","file":)" + Member(c, "file").raw + "}"}, wall);
+      std::vector<std::string> activated;
+      second->SetOnMessage([&activated](const AppMessage &m) { activated.push_back(m.id); });
+      second->ActivateOffline("TEST-KEY0-0000-0001");
+      CheckText(Join(activated), Join(received), id + ": delivered by the activation");
     } else if (surface == "check-in") {
       Check(client->Login("TEST-KEY0-0000-0001"), id + ": login");
       Check(client->GetAppMessages().size() == 2, id + ": two messages after the login");
@@ -277,7 +282,7 @@ void VectorCases(const JsonNode &vectors) {
       Check(client->Login("TEST-KEY0-0000-0001") == shouldVerify, id + ": login result");
     }
     if (!shouldVerify) {
-      Check(client->GetAppMessages().empty() && received == 0 && !client->GetMinAppVersion().has_value(),
+      Check(client->GetAppMessages().empty() && received.empty() && !client->GetMinAppVersion().has_value(),
             id + ": nothing is reported from an answer that does not verify");
       continue;
     }
@@ -285,6 +290,11 @@ void VectorCases(const JsonNode &vectors) {
       *wall = Seconds(Str(c, "clientNow"));
     }
     const JsonNode &expect = Member(c, "expect");
+    std::vector<std::string> delivered;
+    for (const JsonNode &m : Member(Member(surface == "check-in" ? login : c, "expect"), "appMessages").array) {
+      delivered.push_back(Str(m, "id"));
+    }
+    CheckText(Join(received), Join(delivered), id + ": delivered");
     std::string expected;
     for (const JsonNode &m : Member(expect, "appMessages").array) {
       const auto text = [&m](const char *key) { return m.Get(key) != nullptr ? m.Get(key)->stringValue : ""; };
