@@ -375,10 +375,24 @@ if (client.Login(licenseKey) && client.IsUpdateRequired() == authforge::UpdateCh
 
 - **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
 - `SetOnMessage` receives each message once per client: during `Login()`, `LoginFromFile()` and `ActivateOffline()`, before they return, and from the background check that brings a new one. With `authforge::OnlineHeartbeat::On` that is within one check-in interval. Editing a message does not deliver it again. If the callback throws, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
-- **Show once.** A message marked **Show once** is delivered once on each computer (for each user of it). The SDK remembers its id in a file, which it creates when it delivers the first such message: `%LOCALAPPDATA%\AuthForge\messages` on Windows, `~/Library/Application Support/AuthForge/messages` on macOS, otherwise `$XDG_STATE_HOME/authforge/messages` or `~/.local/state/authforge/messages`, one file per app with nothing but ids in it. `SetMessageStatePath` names another file, and `SetMessageStatePath("")` turns it off: the SDK then writes no file, and such a message is delivered once per start. The SDK never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message. The path is in the system's code page, as for `LoginFromFile`.
+- **Show once.** A message marked **Show once** is delivered once on each computer (for each user of it). The SDK remembers its id in a file, which it creates when it delivers the first such message: `%LOCALAPPDATA%\AuthForge\messages` on Windows, `~/Library/Application Support/AuthForge/messages` on macOS, otherwise `$XDG_STATE_HOME/authforge/messages` or `~/.local/state/authforge/messages`, one file per app with nothing but ids in it. You can [choose another file or have none](#the-show-once-file). The SDK never overwrites a file it did not write. Copies of your app that start at the same moment can each receive the message. The path is in the system's code page, as for `LoginFromFile`.
 - `GetAppMessages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
 - `IsUpdateRequired()` compares `SetAppVersion` with `GetMinAppVersion()`, and `IsUpdateAvailable()` with `GetLatestAppVersion()`: `UpdateCheck::Yes` when your app is older, `UpdateCheck::No` when it is not, or when you set no such version. The answer is `UpdateCheck::Unknown` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
 - `ValidateLicense()` delivers no message. An offline file holds the messages and versions from when it was made.
+
+### The show-once file
+
+You do not have to set anything up. To keep the file in your app's own folder, or to leave nothing on the computer, use one setting:
+
+```cpp
+// Your own file (call it before Login()):
+client.SetMessageStatePath(dataDir + "/messages.json");
+
+// No file at all:
+client.SetMessageStatePath("");
+```
+
+With your own file the SDK writes nothing in the default folder; it creates the file, and its folder if it is missing. Without a file, a show-once message is delivered once per start.
 
 ## Migrating from heartbeatMode
 
