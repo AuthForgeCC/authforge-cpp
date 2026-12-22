@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <clocale>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -143,7 +144,7 @@ struct App {
   std::string fields; // extra members of the signed payload, each after a comma
   std::vector<std::string> paths;
   std::vector<std::string> received;
-  std::string statePath;
+  std::optional<std::string> statePath = ""; // "" for no file, std::nullopt for the default one
   int requests = 0;
 
   App() {
@@ -185,7 +186,9 @@ struct App {
     Access::Prepare(*client, [this](const std::string &path) { return Answer(path); }, kNonce, wall, mono);
     client->SetOnMessage(onMessage ? std::move(onMessage)
                                    : [this](const AppMessage &message) { received.push_back(message.id); });
-    client->SetMessageStatePath(statePath);
+    if (statePath.has_value()) {
+      client->SetMessageStatePath(*statePath);
+    }
     return client;
   }
 
@@ -246,6 +249,7 @@ std::unique_ptr<AuthForgeClient> VectorClient(const JsonNode &vectors, std::vect
   Access::Prepare(
       *client, [answers, next](const std::string &) { return Http(200, answers.at((*next)++)); }, kNonce, wall,
       std::make_shared<std::atomic<long long>>(1000));
+  client->SetMessageStatePath("");
   return client;
 }
 
@@ -400,6 +404,66 @@ void ShowOnceAcrossRestarts(const fs::path &folder) {
     ++files;
   }
   Check(files == 1, "no temp file is left");
+}
+
+void SetEnvironment(const std::string &name, const fs::path &value) {
+#ifdef _WIN32
+  _wputenv_s(std::wstring(name.begin(), name.end()).c_str(), value.c_str());
+#else
+  setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+void DefaultFile(const fs::path &home) {
+  // The app's id is "app-test"; the name is the start of its SHA-256.
+  const std::string name = "54fb6baab260fe5ac51abf65dfe9e747.json";
+#if defined(_WIN32)
+  SetEnvironment("LOCALAPPDATA", home);
+  const fs::path file = home / "AuthForge" / "messages" / name;
+#elif defined(__APPLE__)
+  SetEnvironment("HOME", home);
+  const fs::path file = home / "Library" / "Application Support" / "AuthForge" / "messages" / name;
+#else
+  SetEnvironment("HOME", home);
+  SetEnvironment("XDG_STATE_HOME", "");
+  const fs::path file = home / ".local" / "state" / "authforge" / "messages" / name;
+#endif
+  App app;
+  app.statePath = std::nullopt;
+  app.Send({kOnce});
+  app.Login();
+  app.Login();
+  CheckText(Join(app.received), "msg_1", "once across restarts with the default file");
+  CheckText(ReadFile(file), "{\"shownMessages\":[\"msg_1\"]}\n", "the default file");
+#ifdef _WIN32
+  SetEnvironment("LOCALAPPDATA", "");
+#else
+  SetEnvironment("HOME", "");
+#endif
+  const Stderr captured;
+  app.Login();
+  CheckText(Join(app.received), "msg_1 msg_1", "once per start without a data folder");
+  CheckText(captured.Text(), "", "no warning without a data folder");
+}
+
+// The user's folder may have letters that the system's code page lacks, and
+// the app may have chosen another encoding for narrow text.
+void DefaultFiles(const fs::path &folder) {
+  const fs::path base = fs::absolute(folder);
+  const std::string before = std::setlocale(LC_ALL, nullptr);
+  for (const char *locale : {"C", ".UTF-8", "C.UTF-8"}) {
+    if (std::setlocale(LC_ALL, locale) == nullptr) {
+      continue;
+    }
+    DefaultFile(base / locale / "home");
+#ifdef _WIN32
+    DefaultFile(base / locale / L"Jos\u00e9");
+    DefaultFile(base / locale / L"\u0412\u043b\u0430\u0434\u0438\u043c\u0438\u0440 \u65e5\u672c");
+#else
+    DefaultFile(base / locale / "Jos\xc3\xa9 \xd0\x92\xd0\xbb");
+#endif
+  }
+  std::setlocale(LC_ALL, before.c_str());
 }
 
 void NoPathNoFile(const fs::path &folder) {
@@ -592,6 +656,7 @@ int main(int argc, char **argv) {
     VectorCases(vectors);
     Versions(vectors);
     ShowOnceAcrossRestarts(folder);
+    DefaultFiles(folder / "default");
     NoPathNoFile(folder);
     CheckInsAndRenewal();
     Callbacks(folder);

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -449,7 +450,7 @@ public:
   /// LoginFromFile() and ActivateOffline() before they return, and on the
   /// background thread after a check that brought one. Each message once per
   /// client, by its id. A `showOnce` message is delivered once across restarts
-  /// when SetMessageStatePath was called, and once per start without it. Call
+  /// (see SetMessageStatePath). Call
   /// before Login(); the callback should return soon. An exception it throws
   /// is written to stderr as one line; nothing else happens, except that a
   /// `showOnce` message is then delivered again at the next start. Like
@@ -458,14 +459,16 @@ public:
   /// never render them as HTML or Markdown.
   void SetOnMessage(std::function<void(const AppMessage &)> onMessage);
 
-  /// A file in which the SDK remembers which `showOnce` messages the callback
-  /// has received. Choose a place your app may write to and keeps between
-  /// starts, for example in its per-user data folder. The SDK creates the file
-  /// and its folder when the first such message is delivered; it holds the ids
-  /// of the messages and nothing else. A file the SDK did not write is never
-  /// overwritten. The path is in the system's code page, as for
-  /// LoginFromFile(). Without this call, or with "", the SDK writes no file.
-  /// Call before Login().
+  /// The file in which the SDK remembers which `showOnce` messages the callback
+  /// has received. Without this call it is a file for this app in the user's
+  /// own data folder: %LOCALAPPDATA%/AuthForge/messages on Windows,
+  /// ~/Library/Application Support/AuthForge/messages on macOS, otherwise
+  /// $XDG_STATE_HOME/authforge/messages or ~/.local/state/authforge/messages.
+  /// The SDK creates the file and its folder when the first such message is
+  /// delivered; it holds the ids of the messages and nothing else. A file the
+  /// SDK did not write is never overwritten. The path is in the system's code
+  /// page, as for LoginFromFile(). With "" the SDK writes no file. Call before
+  /// Login().
   void SetMessageStatePath(const std::string &path);
 
   /// The last failure reported with a reason (login_failed, heartbeat_failed,
@@ -712,8 +715,8 @@ private:
   void DeliverMessages() noexcept;
   /// Replaces the file at `path` with `contents`: a temp file next to it and
   /// one rename. Throws AuthForgeError "file_write_failed".
-  static void ReplaceFileAt(const std::string &path, const std::string &contents);
-  static void RecordShownMessage(const std::string &path, const std::string &id);
+  static void ReplaceFileAt(const std::filesystem::path &path, const std::string &contents);
+  static void RecordShownMessage(const std::filesystem::path &path, const std::string &id);
   void ValidateAndStore(const std::string &licenseKey);
   void ApplySignedResponse(
       const std::string &responseJson,
@@ -826,9 +829,10 @@ private:
   std::atomic<bool> exitOnFailure_{false};
   // The app's own version, "" when the app did not give one. Guarded by lock_.
   std::string appVersion_;
-  // SetOnMessage and SetMessageStatePath ("" when not set). Guarded by lock_.
+  // SetOnMessage and SetMessageStatePath ("" for no file, std::nullopt for the
+  // default one). Guarded by lock_.
   std::function<void(const AppMessage &)> onMessage_;
-  std::string messageStatePath_;
+  std::optional<std::string> messageStatePath_;
   // Shared with a delivery that is running, which may outlive the client.
   struct MessageDelivery {
     std::unordered_set<std::string> delivered; // ids; guarded by lock_

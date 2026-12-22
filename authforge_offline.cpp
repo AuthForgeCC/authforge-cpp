@@ -812,6 +812,20 @@ void AuthForgeClient::ApplyOfflineLicense(const OfflineLicense &license) {
 
 namespace {
 
+} // namespace
+
+std::string PathText(const std::filesystem::path &path) {
+  try {
+    return path.string();
+  } catch (const std::exception &) {
+    // Not in the system's code page.
+    const auto utf8 = path.u8string();
+    return std::string(utf8.begin(), utf8.end());
+  }
+}
+
+namespace {
+
 [[noreturn]] void ThrowFileWriteFailed(const std::string &detail) {
   throw AuthForgeError("file_write_failed", "file_write_failed: " + detail);
 }
@@ -820,9 +834,9 @@ namespace {
 // directory, then one atomic replace. Creates parent directories. On any
 // failure the temp file is removed and an existing file at `path` is left
 // exactly as it was.
-void WriteFileAtomically(const std::string &path, const std::string &contents, const std::string &tempTag) {
+void WriteFileAtomically(const std::filesystem::path &target, const std::string &contents, const std::string &tempTag) {
   namespace fs = std::filesystem;
-  const fs::path target(path);
+  const std::string path = PathText(target);
   if (!target.has_filename()) {
     ThrowFileWriteFailed("not a file path: " + path);
   }
@@ -836,7 +850,10 @@ void WriteFileAtomically(const std::string &path, const std::string &contents, c
   }
 
   fs::path temp = target;
-  temp.replace_filename("." + target.filename().string() + "." + tempTag + ".tmp");
+  fs::path tempName = ".";
+  tempName += target.filename();
+  tempName += "." + tempTag + ".tmp";
+  temp.replace_filename(tempName);
   {
     std::ofstream out(temp, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -871,7 +888,7 @@ void WriteFileAtomically(const std::string &path, const std::string &contents, c
 
 } // namespace
 
-void AuthForgeClient::ReplaceFileAt(const std::string &path, const std::string &contents) {
+void AuthForgeClient::ReplaceFileAt(const std::filesystem::path &path, const std::string &contents) {
   WriteFileAtomically(path, contents, GenerateNonceHex32());
 }
 

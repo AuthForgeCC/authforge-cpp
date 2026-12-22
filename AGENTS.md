@@ -102,7 +102,7 @@ Setters and accessors:
 | `SetExitOnFailure(bool)` | `false` | `true` restores 2.0.1's `std::exit(1)` when `Login` fails or a definitive background failure arrives without `onFailure`, or when `onFailure` throws (`std::quick_exit(1)` from the background thread, `std::_Exit(1)` on macOS). `LoginFromFile` never exits |
 | `SetAppVersion(const std::string&)` | none | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Call before `Login()`; without it nothing is sent. |
 | `SetOnMessage(std::function<void(const AppMessage &)>)` | none | Receives each new message you wrote to your users in the dashboard. Call before `Login()`. |
-| `SetMessageStatePath(const std::string&)` | none | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. Call before `Login()`. |
+| `SetMessageStatePath(const std::string&)` | a file in the user's data folder | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `SetMessageStatePath("")` writes no file, and such a message then comes once per start. Call before `Login()`. |
 | `GetLastFailure()` | none | `std::optional<authforge::AuthForgeFailure>` (`reason`, `code`, `message`), recorded with or without `onFailure`; cleared by a successful `Login`, `LoginFromFile` or `ActivateOffline` |
 | `GetHwidSource()` | | `"machine-id"`, `"legacy"` (no OS machine id could be read; the reason is printed to `std::cerr` at construction) or `"override"` |
 
@@ -250,9 +250,8 @@ if (const std::optional<std::string> updatesUntil = client.GetUpdatesUntil()) {
 The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
 
 ```cpp
-// All three before Login().
+// Both before Login().
 client.SetAppVersion(kAppVersion);
-client.SetMessageStatePath(stateFile);
 client.SetOnMessage([](const authforge::AppMessage &message) {
   PostToUiThread([message] { ShowNotice(message.title, message.body); }); // plain text
 });
@@ -261,7 +260,7 @@ if (client.Login(licenseKey) && client.IsUpdateRequired() == authforge::UpdateCh
 }
 ```
 
-`SetOnMessage` gets each message once per client, before the login call returns or from a background check. `SetMessageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `UpdateCheck::Unknown` when the SDK cannot tell (no session, or `SetAppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+`SetOnMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `SetMessageStatePath` names another one, and `SetMessageStatePath("")` writes none. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `UpdateCheck::Unknown` when the SDK cannot tell (no session, or `SetAppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
 ### Failure handling
 

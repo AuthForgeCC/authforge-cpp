@@ -63,6 +63,9 @@ extern char **environ;
 
 namespace authforge {
 
+// A path for a message on stderr. In authforge_offline.cpp.
+std::string PathText(const std::filesystem::path &path);
+
 namespace {
 
 std::string JoinAndCompactWhitespace(const std::string &input) {
@@ -545,7 +548,7 @@ struct NotMessageState : std::runtime_error {
 // The ids in the message state file; none when there is no file yet. Throws
 // when it cannot be read or is not a file the SDK wrote, so that another file
 // is never overwritten.
-std::vector<std::string> ReadMessageState(const std::string &path) {
+std::vector<std::string> ReadMessageState(const std::filesystem::path &path) {
   std::ifstream in(path, std::ios::in | std::ios::binary);
   if (!in) {
     std::error_code ec;
@@ -578,6 +581,48 @@ std::vector<std::string> ReadMessageState(const std::string &path) {
     }
   }
   return ids;
+}
+
+// A folder named by an environment variable; empty when it is not set.
+std::filesystem::path EnvironmentFolder(const char *name) {
+#ifdef _WIN32
+#ifdef _MSC_VER
+#pragma warning(suppress : 4996) // _wgetenv: the value is copied at once
+#endif
+  // The wide value: a user's name may have letters the code page lacks.
+  const wchar_t *value = _wgetenv(std::wstring(name, name + std::strlen(name)).c_str());
+  return value != nullptr ? std::filesystem::path(value) : std::filesystem::path();
+#else
+  const char *value = std::getenv(name);
+  return value != nullptr ? std::filesystem::path(value) : std::filesystem::path();
+#endif
+}
+
+// The message state file of an app that names none: one per app in the user's
+// own data folder, the same for every AuthForge SDK. Empty when there is no
+// such folder (a service without HOME).
+std::filesystem::path DefaultMessageStatePath(const std::string &appId) {
+#if defined(_WIN32)
+  const std::filesystem::path base = EnvironmentFolder("LOCALAPPDATA");
+  const char *folder = "AuthForge";
+#elif defined(__APPLE__)
+  const std::filesystem::path base = EnvironmentFolder("HOME") / "Library" / "Application Support";
+  const char *folder = "AuthForge";
+#else
+  std::filesystem::path base = EnvironmentFolder("XDG_STATE_HOME");
+  if (base.empty()) {
+    base = EnvironmentFolder("HOME") / ".local" / "state";
+  }
+  const char *folder = "authforge";
+#endif
+  if (!base.is_absolute()) {
+    return {};
+  }
+  unsigned char hash[crypto_hash_sha256_BYTES];
+  crypto_hash_sha256(hash, reinterpret_cast<const unsigned char *>(appId.data()), appId.size());
+  char name[33];
+  sodium_bin2hex(name, sizeof(name), hash, 16);
+  return base / folder / "messages" / (std::string(name) + ".json");
 }
 
 // One writer of a message state file at a time, for several clients in one
@@ -2158,7 +2203,7 @@ std::vector<AppMessage> AuthForgeClient::CurrentMessagesLocked() const {
 
 // Adds an id to the message state file. It is read again before and after,
 // because another client or another copy of the app may be writing to it too.
-void AuthForgeClient::RecordShownMessage(const std::string &path, const std::string &id) {
+void AuthForgeClient::RecordShownMessage(const std::filesystem::path &path, const std::string &id) {
   std::lock_guard<std::mutex> guard(MessageStateMutex());
   for (int i = 0; i < 3; ++i) {
     std::vector<std::string> shown = ReadMessageState(path);
@@ -2183,7 +2228,8 @@ void AuthForgeClient::RecordShownMessage(const std::string &path, const std::str
 void AuthForgeClient::DeliverMessages() noexcept {
   try {
     std::function<void(const AppMessage &)> onMessage;
-    std::string statePath;
+    std::optional<std::string> namedPath;
+    std::string appId;
     std::shared_ptr<MessageDelivery> delivery;
     std::vector<AppMessage> pending;
     {
@@ -2192,7 +2238,8 @@ void AuthForgeClient::DeliverMessages() noexcept {
         return;
       }
       onMessage = onMessage_;
-      statePath = messageStatePath_;
+      namedPath = messageStatePath_;
+      appId = appId_;
       delivery = messageDelivery_;
       for (AppMessage &message : CurrentMessagesLocked()) {
         if (delivery->delivered.insert(message.id).second) {
@@ -2209,16 +2256,21 @@ void AuthForgeClient::DeliverMessages() noexcept {
       if (delivery->clientGone) {
         return;
       }
-      bool remember = message.showOnce && !statePath.empty();
-      if (remember) {
+      std::filesystem::path statePath;
+      bool remember = false;
+      if (message.showOnce) {
         try {
+          // Throws for a name that is not text in the code page.
+          statePath = namedPath.has_value() ? std::filesystem::path(*namedPath) : DefaultMessageStatePath(appId);
+          remember = !statePath.empty();
           const std::vector<std::string> shown =
-              TryMessageState(delivery->stateWarned, [&] { return ReadMessageState(statePath); });
+              remember ? TryMessageState(delivery->stateWarned, [&] { return ReadMessageState(statePath); })
+                       : std::vector<std::string>{};
           if (std::find(shown.begin(), shown.end(), message.id) != shown.end()) {
             continue;
           }
         } catch (const std::exception &error) {
-          WarnMessageState(delivery->stateWarned, statePath, error);
+          WarnMessageState(delivery->stateWarned, namedPath.value_or(PathText(statePath)), error);
           remember = false;
         }
       }
@@ -2237,7 +2289,7 @@ void AuthForgeClient::DeliverMessages() noexcept {
       try {
         TryMessageState(delivery->stateWarned, [&] { RecordShownMessage(statePath, message.id); });
       } catch (const std::exception &error) {
-        WarnMessageState(delivery->stateWarned, statePath, error);
+        WarnMessageState(delivery->stateWarned, PathText(statePath), error);
       }
     }
   } catch (...) {

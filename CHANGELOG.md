@@ -5,7 +5,7 @@
 ### Added
 
 - **`SetAppVersion()`**: gives the client the version of your own app, for example `2.4.1`. Call it before `Login()`. It is sent as `appVersion` with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and AuthForge records it in the app's auth log and decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. An app that does not use it sends exactly what it sent before.
-- **Remote messages**: `SetOnMessage` receives each message you write to your users in the dashboard, and `GetAppMessages()` lists the current ones. They come with a login, a renewal, a check-in or an offline file, as plain text that your app shows as it likes. A show-once message is delivered once on each computer with `SetMessageStatePath`, which names the file the SDK remembers it in, and once per start without it.
+- **Remote messages**: `SetOnMessage` receives each message you write to your users in the dashboard, and `GetAppMessages()` lists the current ones. They come with a login, a renewal, a check-in or an offline file, as plain text that your app shows as it likes. A show-once message is delivered once on each computer: the SDK remembers its id in a file in the user's own data folder. `SetMessageStatePath` names another file, and `SetMessageStatePath("")` writes none.
 - **The minimum version**: `GetMinAppVersion()` and `GetLatestAppVersion()` return the versions you set in the dashboard, and `IsUpdateRequired()` and `IsUpdateAvailable()` compare them with `SetAppVersion`. The SDK only reports them; the session goes on.
 - An app that uses none of this behaves as before: no callback, no file and the same requests.
 
