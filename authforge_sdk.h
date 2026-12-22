@@ -75,9 +75,9 @@ public:
 
   const std::string &code() const noexcept { return code_; }
   /// The message the app's owner wrote for the kill switch, as the server
-  /// signed it: plain text that may contain line breaks. Show it as text and
-  /// never render it as HTML or Markdown. Empty when the owner wrote none,
-  /// and for every code other than kill_switch.
+  /// signed it: one line of plain text of up to 200 characters. Show it as
+  /// text and never render it as HTML or Markdown. Empty when the owner
+  /// wrote none, and for every code other than kill_switch.
   const std::string &killSwitchMessage() const noexcept { return killSwitchMessage_; }
   /// Transient failures keep the session; background check-ins continue.
   bool isTransient() const { return IsTransientErrorCode(code_); }
@@ -145,9 +145,9 @@ struct ValidateLicenseResult {
   /// `errorCode`. Empty when `valid` is true.
   std::string errorMessage;
   /// When `errorCode` is kill_switch: the text the app's owner wrote for the
-  /// kill switch (AuthForgeError::killSwitchMessage()), plain text that may
-  /// contain line breaks. Empty when the owner wrote none, and for every
-  /// other code.
+  /// kill switch (AuthForgeError::killSwitchMessage()), one line of plain
+  /// text of up to 200 characters, to be shown as text. Empty when the owner
+  /// wrote none, and for every other code.
   std::string killSwitchMessage;
 };
 
