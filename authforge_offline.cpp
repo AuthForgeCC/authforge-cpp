@@ -903,8 +903,12 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
     // Same HWID and nonce generator as Login, and the app secret only when
     // the client has one; PostJson applies the same base URL, timeout and
     // retry policy (rate_limited with a fresh nonce, one network retry).
-    const std::string body = WithAppVersion(BuildLicenseKeyBody(licenseKey, nonce_()));
-    const std::string response = PostJson("/auth/offline/activate", body);
+    const std::string nonce = nonce_();
+    const std::string body = WithAppVersion(BuildLicenseKeyBody(licenseKey, nonce));
+    // The nonce of the attempt that was answered: a signed refusal is checked
+    // against it.
+    std::string usedNonce = nonce;
+    const std::string response = PostJson("/auth/offline/activate", body, &usedNonce);
 
     JsonValue status;
     ExtractJsonValue(response, "status", status);
@@ -920,7 +924,8 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
             "unexpected_response: status=" + (status.exists ? status.value : std::string("<missing>")) +
                 " error=" + (error.exists ? error.value : std::string("<missing>")));
       }
-      throw ServerFailure(response);
+      // The kill switch answers this call with a refusal the server signed.
+      throw FailureFrom(response, RefusedRequest{licenseKey, hwid_, usedNonce});
     }
 
     JsonValue file;

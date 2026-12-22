@@ -163,11 +163,22 @@ if(AUTHFORGE_BUILD_TESTS)
     COMMAND messages_test "${CMAKE_CURRENT_SOURCE_DIR}/app_messages_vectors.json" "${CMAKE_CURRENT_BINARY_DIR}/messages-test"
   )
 
+  # The kill switch and "sign out everywhere" against the shared vectors
+  # (signed_failure_vectors.json, from the AuthForge server's tests): each
+  # case through the reader of a signed refusal and through ValidateLicense
+  # against a server on 127.0.0.1, with the real libcurl transport.
+  authforge_add_test_executable(signed_failure_vectors_test tests/signed_failure_vectors_test.cpp authforge_sdk.cpp)
+  add_test(
+    NAME signed_failure_vectors
+    COMMAND signed_failure_vectors_test "${CMAKE_CURRENT_SOURCE_DIR}/signed_failure_vectors.json"
+  )
+
   # The tests below need no private JSON reader, so they compile both SDK
   # sources instead of including authforge_offline.cpp.
 
-  # Variables across check-ins and the HWID / license key binding of signed
-  # responses, with payloads signed by a throwaway key and a fake transport.
+  # Variables across check-ins, the HWID / license key binding of signed
+  # responses, and signed refusals (the kill switch, sign out everywhere),
+  # with payloads signed by a throwaway key and a fake transport.
   authforge_add_test_executable(signed_response_test tests/signed_response_test.cpp authforge_sdk.cpp authforge_offline.cpp)
   add_test(NAME signed_response COMMAND signed_response_test)
 

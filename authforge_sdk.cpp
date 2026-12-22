@@ -407,6 +407,54 @@ std::optional<std::string> TopLevelObject(const std::string &json, const std::st
   return std::nullopt;
 }
 
+// True when `json` is one JSON object and nothing else: its direct members
+// are walked to the closing brace (each name decoded, each value stepped
+// over) and only whitespace follows it. ReadTopLevelJsonMember stops at the
+// member it was asked for and does not look at what comes after it.
+bool IsJsonObjectText(const std::string &json) {
+  std::size_t pos = 0;
+  SkipJsonWhitespace(json, pos);
+  if (pos >= json.size() || json[pos] != '{') {
+    return false;
+  }
+  ++pos;
+  SkipJsonWhitespace(json, pos);
+  if (pos < json.size() && json[pos] == '}') {
+    ++pos;
+  } else {
+    std::string name;
+    while (true) {
+      SkipJsonWhitespace(json, pos);
+      if (!ReadJsonString(json, pos, name)) {
+        return false;
+      }
+      SkipJsonWhitespace(json, pos);
+      if (pos >= json.size() || json[pos] != ':') {
+        return false;
+      }
+      ++pos;
+      SkipJsonWhitespace(json, pos);
+      if (!SkipJsonValue(json, pos)) {
+        return false;
+      }
+      SkipJsonWhitespace(json, pos);
+      if (pos >= json.size()) {
+        return false;
+      }
+      if (json[pos] == '}') {
+        ++pos;
+        break;
+      }
+      if (json[pos] != ',') {
+        return false;
+      }
+      ++pos;
+    }
+  }
+  SkipJsonWhitespace(json, pos);
+  return pos == json.size();
+}
+
 // The `updatesUntil` of a signed payload (a login, renewal or check-in answer,
 // or an offline license file): the end of the license's update window as the
 // server signed it, an ISO 8601 string. std::nullopt when the license has no
@@ -782,6 +830,10 @@ bool IsTransientErrorCode(const std::string &code) {
       "app_disabled",
       "invalid_app",
       "app_secret_required",
+      // The kill switch and "sign out everywhere". Reported only from a
+      // refusal the server signed for the request: see FailureFrom.
+      "kill_switch",
+      "signed_out",
       "offline_activation_disabled",
       "offline_activation_requires_perpetual",
       "offline_activation_requires_seats",
@@ -1151,6 +1203,7 @@ ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licens
     result.valid = false;
     result.errorCode = exc.code();
     result.errorMessage = exc.what();
+    result.killSwitchMessage = exc.killSwitchMessage();
     return result;
   } catch (const std::exception &exc) {
     // The text is a code when the SDK's own decoding threw (invalid_base64),
@@ -1447,6 +1500,145 @@ void AuthForgeClient::RejectMalformedFailure(const std::string &responseJson) {
   }
 }
 
+// Reads the signed part of a refusal (the server's
+// public-auth/signed-failure.ts; the shared cases are in
+// signed_failure_vectors.json). The server signs two refusals with the app's
+// key, the kill switch and "sign out everywhere", the way it signs a session:
+//
+//   { "status": "failed", "error": "app_disabled" or "session_expired",
+//     "payload": "<base64>", "signature": "<base64>", "keyId": "..." }
+//
+// and the payload is the JSON
+//
+//   { "status": "failed", "error": "kill_switch" or "signed_out",
+//     "message": "...", "appId": "...", "licenseKey": "...", "hwid": "...",
+//     "nonce": "...", "timestamp": "...", "requestId": "..." }
+//
+// Accepted means all of: the signature over the payload text verifies with
+// one of this client's public keys; the payload is a JSON object whose own
+// status is exactly "failed" and whose error is a code; its appId, licenseKey
+// and hwid are strings equal to this client's app ID and to the request's
+// values; its nonce is the request's (a request that sent none accepts only a
+// payload that has no nonce member at all). Comparisons are exact: no
+// trimming, no case folding. Nothing is taken from a payload before its
+// signature has verified.
+//
+// The unsigned answer is read with the reader the rest of the unsigned answer
+// is read with. The payload's members are read as its own direct members
+// (ReadTopLevelJsonMember), never by searching its text for a name: it holds
+// the license key, the device ID and the seller's message, and a value that
+// spells a member's name must not be taken for the member (FIX-10, #221).
+AuthForgeClient::SignedFailure AuthForgeClient::ReadSignedFailure(const std::string &responseJson,
+                                                                  const RefusedRequest &request) const {
+  const auto rejected = [](const char *reason) {
+    SignedFailure result;
+    result.kind = SignedFailure::Kind::Rejected;
+    result.reason = reason;
+    return result;
+  };
+  constexpr const char *kNotARefusal = "the signed payload is not a refusal";
+
+  JsonValue payload;
+  JsonValue signature;
+  ExtractJsonValue(responseJson, "payload", payload);
+  ExtractJsonValue(responseJson, "signature", signature);
+  // A member that is not there and a JSON null both count as absent.
+  const auto absent = [](const JsonValue &member) {
+    return !member.exists || (!member.isString && member.value == "null");
+  };
+  if (absent(payload) && absent(signature)) {
+    return SignedFailure{};
+  }
+  const auto text = [](const JsonValue &member) { return member.exists && member.isString && !member.value.empty(); };
+  if (!text(payload) || !text(signature)) {
+    return rejected("the refusal's signed part is incomplete");
+  }
+
+  // Over the UTF-8 bytes of the payload string as it was sent.
+  try {
+    VerifySignature(payload.value, signature.value);
+  } catch (...) {
+    return rejected("the refusal's signature does not verify");
+  }
+
+  std::string payloadJson;
+  try {
+    const std::vector<unsigned char> payloadBytes = DecodeBase64Any(payload.value);
+    payloadJson.assign(payloadBytes.begin(), payloadBytes.end());
+  } catch (...) {
+    return rejected(kNotARefusal);
+  }
+  if (!IsJsonObjectText(payloadJson)) {
+    return rejected(kNotARefusal);
+  }
+  std::string signedStatus;
+  std::string code;
+  if (ReadTopLevelJsonMember(payloadJson, "status", signedStatus) != JsonMemberState::String ||
+      signedStatus != "failed" ||
+      ReadTopLevelJsonMember(payloadJson, "error", code) != JsonMemberState::String || !IsErrorCodeToken(code)) {
+    return rejected(kNotARefusal);
+  }
+
+  // A member that is missing, is not a string or cannot be decoded equals
+  // nothing this client sent.
+  const auto same = [&payloadJson](const char *key, const std::string &sent) {
+    std::string value;
+    return ReadTopLevelJsonMember(payloadJson, key, value) == JsonMemberState::String && value == sent;
+  };
+  bool nonceMatches = false;
+  if (request.nonce.has_value()) {
+    nonceMatches = same("nonce", *request.nonce);
+  } else {
+    // The request carried no nonce: only a payload without the member is its
+    // answer. One with a nonce, whatever its value or type, answers another
+    // request.
+    std::string unused;
+    nonceMatches = ReadTopLevelJsonMember(payloadJson, "nonce", unused) == JsonMemberState::Absent;
+  }
+  if (!same("appId", appId_) || !request.licenseKey.has_value() || !same("licenseKey", *request.licenseKey) ||
+      !same("hwid", request.hwid) || !nonceMatches) {
+    return rejected("the signed refusal is not for this request");
+  }
+
+  SignedFailure result;
+  result.kind = SignedFailure::Kind::Accepted;
+  result.code = code;
+  // The seller's text when it is a non-empty string; anything else is no message.
+  std::string message;
+  if (ReadTopLevelJsonMember(payloadJson, "message", message) == JsonMemberState::String) {
+    result.message = message;
+  }
+  return result;
+}
+
+// The one place a failed answer to Login, ValidateLicense, a renewal, a
+// check-in or ActivateOffline becomes an error.
+//
+// - No signed part: the unsigned code, as in every release before 3.2.0
+//   (ServerFailure, where kill_switch and signed_out are unexpected_response).
+// - A signed part that verifies and is bound to this request: the code inside
+//   it, and for the kill switch the seller's message. The unsigned code
+//   beside it is ignored. A message on any other code is ignored.
+// - A signed part that does not verify, was signed for another request,
+//   device, license or app, or is no refusal: unexpected_response, a
+//   transient code. It is treated as an answer that got damaged on the way,
+//   so it ends no session, whatever the unsigned code beside it says.
+AuthForgeError AuthForgeClient::FailureFrom(const std::string &responseJson, const RefusedRequest &request) const {
+  const SignedFailure signedPart = ReadSignedFailure(responseJson, request);
+  switch (signedPart.kind) {
+  case SignedFailure::Kind::Accepted:
+    if (signedPart.code == "kill_switch" && !signedPart.message.empty()) {
+      return AuthForgeError(signedPart.code, signedPart.code + ": " + signedPart.message, signedPart.message);
+    }
+    return AuthForgeError(signedPart.code);
+  case SignedFailure::Kind::Rejected:
+    return AuthForgeError("unexpected_response", "unexpected_response: " + signedPart.reason);
+  case SignedFailure::Kind::Unsigned:
+    break;
+  }
+  return ServerFailure(responseJson);
+}
+
 void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
   std::string sessionToken;
   std::optional<std::string> sessionLicenseKey;
@@ -1479,23 +1671,29 @@ void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
 }
 
 // Starts the session again with the license key and this device, and the app
-// secret when the client has one (the expired token proves nothing); the
-// server never takes a new seat for it. Checked as a login answer.
+// secret when the client has one; the server never takes a new seat for it.
+// The request also shows the session being renewed, expired or not, exactly
+// as the client holds it: after "sign out everywhere" the server renews only
+// for a device that shows a session issued since then. Checked as a login
+// answer.
 void AuthForgeClient::Renew(std::uint64_t generation) {
   std::string licenseKey;
+  std::string sessionToken;
   {
     std::lock_guard<std::mutex> guard(lock_);
     if (sessionGeneration_ != generation) {
       return;
     }
     licenseKey = licenseKey_;
+    sessionToken = sessionToken_;
   }
   if (licenseKey.empty()) {
     throw AuthForgeError("missing_license_key");
   }
   const std::string nonce = nonce_();
   std::string usedNonce = nonce;
-  const std::string response = PostJson("/auth/renew", BuildValidateBody(licenseKey, nonce), &usedNonce);
+  const std::string response =
+      PostJson("/auth/renew", BuildValidateBody(licenseKey, nonce, sessionToken), &usedNonce);
   RejectMalformedFailure(response);
   ApplySignedResponse(response, usedNonce, licenseKey, SigningContext::Renew, true, nullptr, generation);
 }
@@ -1545,8 +1743,15 @@ std::string AuthForgeClient::BuildLicenseKeyBody(const std::string &licenseKey, 
   return BuildJsonBody(fields);
 }
 
-std::string AuthForgeClient::BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const {
+std::string AuthForgeClient::BuildValidateBody(const std::string &licenseKey, const std::string &nonce,
+                                               const std::string &sessionToken) const {
   std::string body = BuildLicenseKeyBody(licenseKey, nonce);
+  // Only a renewal names a session, and only when the client holds one: the
+  // key is left out otherwise, never sent empty.
+  if (!sessionToken.empty() && body.size() >= 2 && body.back() == '}') {
+    body.back() = ',';
+    body += BuildJsonBody({{"sessionToken", sessionToken}}).substr(1);
+  }
   // BuildJsonBody always emits string values; splice ttlSeconds in as a raw
   // integer when the caller requested a custom session lifetime.
   if (ttlSeconds_ > 0 && body.size() >= 2 && body.back() == '}') {
@@ -1589,7 +1794,10 @@ void AuthForgeClient::ApplySignedResponse(
   JsonValue status;
   ExtractJsonValue(responseJson, "status", status);
   if (!IsSuccessStatus(status)) {
-    throw ServerFailure(responseJson);
+    // A refusal the server signed is bound to this request: this device, the
+    // license key the request named (for a check-in, the session's) and the
+    // nonce of the attempt that was answered.
+    throw FailureFrom(responseJson, RefusedRequest{licenseKey, hwid_, expectedNonce});
   }
 
   const std::optional<std::string> rawPayloadOpt = ExtractJsonString(responseJson, "payload");
@@ -1938,6 +2146,14 @@ std::string AuthForgeClient::ExtractServerError(const std::string &responseJson)
 
 AuthForgeError AuthForgeClient::ServerFailure(const std::string &responseJson) const {
   const std::string code = ExtractServerError(responseJson);
+  // The codes of the kill switch and of "sign out everywhere" end a session,
+  // and the server sends them only inside a signed refusal, next to an
+  // unsigned code that older SDKs know (app_disabled, session_expired). As
+  // the unsigned code of an answer they are something anyone on the network
+  // path can write, so they are not reported from here.
+  if (code == "kill_switch" || code == "signed_out") {
+    return AuthForgeError("unexpected_response", "unexpected_response: " + code + " without a signed refusal");
+  }
   if (code == "rate_limited") {
     return AuthForgeError(code, RateLimitMessage(responseJson));
   }
@@ -2000,6 +2216,7 @@ void AuthForgeClient::RecordFailure(const std::string &reason, const std::except
       failure.message = exc->what();
       if (const auto *error = dynamic_cast<const AuthForgeError *>(exc)) {
         failure.code = error->code();
+        failure.killSwitchMessage = error->killSwitchMessage();
       } else {
         // Plain exceptions carry the code first ("read_error: ...").
         const std::string token = ToLower(Trim(failure.message.substr(0, failure.message.find(':'))));

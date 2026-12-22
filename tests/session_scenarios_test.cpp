@@ -2,7 +2,8 @@
 //
 // Runs every scenario of session_scenario_vectors.json (generated in the Node
 // SDK, copied unmodified into every SDK repo): login, background checks, lost
-// responses, the clocks, session renewal and a client without an app secret.
+// responses, the clocks, session renewal, a client without an app secret, and
+// the kill switch and "sign out everywhere" (refusals the server signs).
 // Implements the file's
 // `conventions`: a fake AuthForge server on 127.0.0.1 (a real socket, the real
 // libcurl transport) answers with sessions signed by the scenario key, the
@@ -336,6 +337,11 @@ public:
     std::lock_guard<std::mutex> guard(mutex_);
     return responses_.size() - next_;
   }
+  // Scripted responses the server could not build (an unknown kind or forge).
+  std::vector<std::string> Problems() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return problems_;
+  }
 
 private:
   void Serve() {
@@ -390,16 +396,29 @@ private:
     int status = 500;
     std::string answer = "{\"status\":\"failed\",\"error\":\"system_error\"}";
     if (entry.has_value()) {
-      const std::string kind = Str(*entry, "kind");
-      if (kind == "drop") {
-        return; // read the whole request, closed without an answer
-      }
-      if (kind == "error") {
-        status = static_cast<int>(Num(*entry, "status"));
-        answer = "{\"status\":\"failed\",\"error\":" + JsonString(Str(*entry, "error")) + "}";
-      } else if (kind == "success") {
-        status = 200;
-        answer = Success(*entry, body);
+      try {
+        const std::string kind = Str(*entry, "kind");
+        if (kind == "drop") {
+          return; // read the whole request, closed without an answer
+        }
+        if (kind == "error") {
+          const std::string failed = "{\"status\":\"failed\",\"error\":" + JsonString(Str(*entry, "error")) + "}";
+          status = static_cast<int>(Num(*entry, "status"));
+          answer = failed;
+        } else if (kind == "refusal") {
+          const std::string refused = Refusal(*entry, body);
+          status = static_cast<int>(Num(*entry, "status"));
+          answer = refused;
+        } else if (kind == "success") {
+          answer = Success(*entry, body);
+          status = 200;
+        } else {
+          throw std::runtime_error("unknown response kind " + kind);
+        }
+      } catch (const std::exception &exc) {
+        // Answered 500 system_error; the step fails on the recorded problem.
+        std::lock_guard<std::mutex> guard(mutex_);
+        problems_.push_back(exc.what());
       }
     }
     const std::string response = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") +
@@ -457,6 +476,53 @@ private:
            ",\"signature\":" + JsonString(signer_.Sign(payloadBase64)) + ",\"keyId\":" + JsonString(app_.keyId) + "}";
   }
 
+  // The conventions' `refusal`: a failed answer with a part the server signed.
+  // The payload is {status:'failed', error:<signedError>, message, appId,
+  // licenseKey, hwid, nonce, timestamp, requestId} in that order, the message
+  // left out when the entry has none. forge 'message': the payload is signed,
+  // then sent with another message under the signature of the original.
+  // forge 'nonce': the payload names another nonce and is signed correctly.
+  // A refusal does not count as a success response.
+  std::string Refusal(const JsonNode &entry, const std::string &requestBody) {
+    const JsonNode request = authforge::JsonReader(requestBody).ParseDocument();
+    const JsonNode *nonce = request.Get("nonce");
+    const JsonNode *hwid = request.Get("hwid");
+    const std::string requestNonce = nonce != nullptr ? nonce->stringValue : "";
+    const std::string requestHwid = hwid != nullptr ? hwid->stringValue : "";
+    const JsonNode *forge = entry.Get("forge");
+    const std::string forged = forge != nullptr ? forge->stringValue : "";
+    if (!forged.empty() && forged != "message" && forged != "nonce") {
+      throw std::runtime_error("unknown forge " + forged);
+    }
+    const JsonNode *message = entry.Get("message");
+    const std::string signedError = Str(entry, "signedError");
+    const std::string timestamp = IsoUtc(clock_->load());
+    std::size_t requestNumber = 0;
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      requestNumber = requests_.size();
+    }
+    const auto payloadWith = [&](const std::string *text) {
+      return "{\"status\":\"failed\",\"error\":" + JsonString(signedError) +
+             (text != nullptr ? ",\"message\":" + JsonString(*text) : std::string()) + ",\"appId\":" +
+             JsonString(app_.appId) + ",\"licenseKey\":" + JsonString(app_.licenseKey) + ",\"hwid\":" +
+             JsonString(requestHwid) + ",\"nonce\":" +
+             JsonString(forged == "nonce" ? std::string("0123456789abcdeffedcba9876543210") : requestNonce) +
+             ",\"timestamp\":" + JsonString(timestamp) + ",\"requestId\":" +
+             JsonString("scenario-refusal-" + std::to_string(requestNumber)) + "}";
+    };
+    const std::string signedPayload =
+        Base64(payloadWith(message != nullptr ? &message->stringValue : nullptr), sodium_base64_VARIANT_ORIGINAL);
+    std::string sentPayload = signedPayload;
+    if (forged == "message") {
+      const std::string changed = "Install the update from attacker.example.";
+      sentPayload = Base64(payloadWith(&changed), sodium_base64_VARIANT_ORIGINAL);
+    }
+    return "{\"status\":\"failed\",\"error\":" + JsonString(Str(entry, "error")) + ",\"payload\":" +
+           JsonString(sentPayload) + ",\"signature\":" + JsonString(signer_.Sign(signedPayload)) + ",\"keyId\":" +
+           JsonString(app_.keyId) + "}";
+  }
+
   const Signer &signer_;
   const App app_;
   std::shared_ptr<std::atomic<long long>> clock_;
@@ -469,6 +535,7 @@ private:
   std::size_t next_ = 0;
   std::size_t unanswered_ = 0;
   std::vector<Recorded> requests_;
+  std::vector<std::string> problems_;
   std::string lastToken_;
   std::uint64_t successes_ = 0;
 };
@@ -530,14 +597,19 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
   auto failures = std::make_shared<std::vector<std::string>>();
   // what() of each failure the callback received, next to its code.
   auto failureTexts = std::make_shared<std::vector<std::string>>();
+  // killSwitchMessage() of each failure the callback received; std::nullopt
+  // for one that is not an AuthForgeError.
+  auto failureKillSwitchMessages = std::make_shared<std::vector<std::optional<std::string>>>();
   auto client = std::make_unique<AuthForgeClient>(
       app.appId, noAppSecret ? std::string() : app.appSecret, Str(root, "publicKey"),
       Member(config, "onlineHeartbeat").boolValue ? authforge::OnlineHeartbeat::On : authforge::OnlineHeartbeat::Off,
       static_cast<int>(Num(config, "heartbeatInterval")), server.BaseUrl(),
-      [failures, failureTexts](const std::string &, const std::exception *exc) {
+      [failures, failureTexts, failureKillSwitchMessages](const std::string &, const std::exception *exc) {
         const auto *error = dynamic_cast<const AuthForgeError *>(exc);
         failures->push_back(error != nullptr ? error->code() : (exc != nullptr ? exc->what() : "?"));
         failureTexts->push_back(exc != nullptr ? exc->what() : "");
+        failureKillSwitchMessages->push_back(error != nullptr ? std::optional<std::string>(error->killSwitchMessage())
+                                                               : std::nullopt);
       },
       10, 0, "");
   client->SetAutoRenew(Member(config, "autoRenew").boolValue);
@@ -556,6 +628,7 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
     server.Script(Member(step, "responses").array);
     failures->clear();
     failureTexts->clear();
+    failureKillSwitchMessages->clear();
 
     const std::string action = Str(step, "action");
     bool loggedIn = false;
@@ -574,6 +647,9 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
                                                 std::to_string(requests.size()) + ")");
     Check(server.Unanswered() == 0, label + ": a request found no scripted response");
     Check(server.Leftover() == 0, label + ": scripted responses left over");
+    for (const std::string &problem : server.Problems()) {
+      Check(false, label + ": the fake server could not build a response: " + problem);
+    }
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const std::string at = label + ": request " + std::to_string(i + 1);
       JsonNode body;
@@ -686,6 +762,25 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
       }
       Check(*failures == want, label + ": failures " + codes->raw + " (got [" + got + "])");
     }
+    // killSwitchMessage: the kill switch message of the failure the step
+    // reported, on the error the callback received last (on a login step, the
+    // login's failure) and in GetLastFailure(). null: that failure carries
+    // none, which this SDK reports as the empty string.
+    if (const JsonNode *wantMessage = expect.Get("killSwitchMessage"); wantMessage != nullptr) {
+      const std::string want = wantMessage->kind == JsonNode::Kind::Null ? std::string() : wantMessage->stringValue;
+      Check(wantMessage->kind == JsonNode::Kind::Null || !want.empty(),
+            label + ": the expected killSwitchMessage is null or a non-empty string");
+      const bool reported = !failureKillSwitchMessages->empty() && failureKillSwitchMessages->back().has_value();
+      Check(reported, label + ": the step reported a failure that is an AuthForgeError");
+      if (reported) {
+        const std::string &got = *failureKillSwitchMessages->back();
+        Check(got == want, label + ": killSwitchMessage() of the callback's error is \"" + want + "\" (got \"" + got + "\")");
+      }
+      const auto last = client->GetLastFailure();
+      Check(last.has_value() && last->killSwitchMessage == want,
+            label + ": GetLastFailure()->killSwitchMessage is \"" + want + "\" (got \"" +
+                (last.has_value() ? last->killSwitchMessage : std::string("no failure")) + "\")");
+    }
   }
   client.reset();
 }
@@ -725,7 +820,7 @@ int main(int argc, char **argv) {
       throw std::runtime_error("sodium_init failed");
     }
     const JsonNode root = authforge::JsonReader(ReadFile(argv[1])).ParseDocument();
-    Check(Num(root, "version") == 1, "vectors version is 1");
+    Check(Num(root, "version") == 2, "vectors version is 2");
     Check(Str(root, "algorithm") == "ed25519", "vectors algorithm is ed25519");
     const Signer signer(Str(root, "signingSeed"));
     Check(signer.PublicKey() == Str(root, "publicKey"), "the signing seed gives the file's public key");
@@ -740,13 +835,18 @@ int main(int argc, char **argv) {
 
     std::size_t count = 0;
     bool ranNoAppSecret = false;
+    bool ranKillSwitch = false;
+    bool ranKillSwitchDefaultMode = false;
     for (const JsonNode &scenario : Member(root, "scenarios").array) {
       RunScenario(root, scenario, signer);
       ranNoAppSecret = ranNoAppSecret || Str(scenario, "name") == "no_app_secret";
+      ranKillSwitch = ranKillSwitch || Str(scenario, "name") == "kill_switch_and_sign_out";
+      ranKillSwitchDefaultMode = ranKillSwitchDefaultMode || Str(scenario, "name") == "kill_switch_in_the_default_mode";
       ++count;
     }
-    Check(count == 6, "six scenarios (got " + std::to_string(count) + ")");
+    Check(count == 8, "eight scenarios (got " + std::to_string(count) + ")");
     Check(ranNoAppSecret, "the no_app_secret scenario is in the file");
+    Check(ranKillSwitch && ranKillSwitchDefaultMode, "the two kill switch scenarios are in the file");
     std::cout << "ran " << count << " session scenarios\n";
   } catch (const std::exception &exc) {
     std::cerr << "FAIL: exception: " << exc.what() << "\n";

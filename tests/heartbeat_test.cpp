@@ -97,6 +97,11 @@ struct HeartbeatTestAccess {
   static bool KnownServerError(const AuthForgeClient &client, const std::string &code) {
     return client.knownServerErrors_.count(code) != 0;
   }
+  // The body of a renewal of `sessionToken` ("" when the client holds none).
+  static std::string RenewalBody(const AuthForgeClient &client, const std::string &licenseKey,
+                                 const std::string &nonce, const std::string &sessionToken) {
+    return client.BuildValidateBody(licenseKey, nonce, sessionToken);
+  }
 };
 
 } // namespace authforge
@@ -414,7 +419,8 @@ std::string BodyKeys(const std::string &body) {
 
 // The app's own version: the last member of the bodies of Login,
 // ValidateLicense, a renewal and ActivateOffline, and nowhere else. Without
-// one, TestOptionalAppSecret pins the bodies byte for byte.
+// one, TestOptionalAppSecret pins the bodies byte for byte. A renewal also
+// shows the session it renews, after the nonce.
 void TestAppVersion(const Vector &validateSuccess) {
   const std::string nonce = "nonce-validate-001";
   const std::string key = "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
@@ -449,10 +455,12 @@ void TestAppVersion(const Vector &validateSuccess) {
         Check(false, label + ": six requests (got " + std::to_string(bodies.size()) + ")");
         continue;
       }
-      const std::string session = key + (ttl > 0 ? ",\"ttlSeconds\":7200" : "") + c.member + "}";
+      const std::string tail = std::string(ttl > 0 ? ",\"ttlSeconds\":7200" : "") + c.member + "}";
+      const std::string session = key + tail;
       Check(bodies[0] == session, label + ": Login body (got " + bodies[0] + ")");
       Check(bodies[1] == session, label + ": ValidateLicense body (got " + bodies[1] + ")");
-      Check(bodies[3] == session, label + ": renewal body (got " + bodies[3] + ")");
+      Check(bodies[3] == key + ",\"sessionToken\":\"session.validate.token\"" + tail,
+            label + ": renewal body (got " + bodies[3] + ")");
       Check(bodies[4] == key + c.member + "}", label + ": ActivateOffline body (got " + bodies[4] + ")");
       Check(bodies[2].find("appVersion") == std::string::npos, label + ": not in a check-in (got " + bodies[2] + ")");
       Check(bodies[5].find("appVersion") == std::string::npos, label + ": not in a self-ban (got " + bodies[5] + ")");
@@ -462,7 +470,8 @@ void TestAppVersion(const Vector &validateSuccess) {
 
 // The app secret is optional. A client created with "" (the one way this SDK
 // takes "no secret") makes every online call and sends no appSecret key; a
-// client with a secret sends exactly the bodies it sent before. An app that
+// client with a secret sends exactly the bodies it sent before, and since
+// 3.2.0 a renewal also shows the session it renews. An app that
 // requires its secret answers app_secret_required: definitive, never retried,
 // with a message that says what to change.
 void TestOptionalAppSecret(const Vector &validateSuccess) {
@@ -503,14 +512,18 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
     }
     Check(bodies[0] == keyBody + "}", label + ": Login body (got " + bodies[0] + ")");
     Check(bodies[1] == keyBody + "}", label + ": ValidateLicense body (got " + bodies[1] + ")");
-    Check(bodies[3] == keyBody + "}", label + ": renewal body (got " + bodies[3] + ")");
+    // The renewal shows the session the login stored (the vector's token).
+    Check(bodies[3] == keyBody + ",\"sessionToken\":\"session.validate.token\"}",
+          label + ": renewal body (got " + bodies[3] + ")");
     Check(bodies[5] == keyBody + ",\"revokeLicense\":false,\"blacklistHwid\":true,\"blacklistIp\":false}",
           label + ": SelfBan body before a session (got " + bodies[5] + ")");
-    for (const std::size_t index : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+    for (const std::size_t index : {std::size_t{0}, std::size_t{1}}) {
       Check(BodyKeys(bodies[index]) == keyOnly,
             label + ": request " + std::to_string(index + 1) + " keys are " + keyOnly + " (got " +
                 BodyKeys(bodies[index]) + ")");
     }
+    Check(BodyKeys(bodies[3]) == keyOnly + ",sessionToken",
+          label + ": renewal keys are " + keyOnly + ",sessionToken (got " + BodyKeys(bodies[3]) + ")");
     Check(BodyKeys(bodies[5]) == keyOnly + ",revokeLicense,blacklistHwid,blacklistIp",
           label + ": SelfBan keys before a session (got " + BodyKeys(bodies[5]) + ")");
     // A check-in and a self-ban with a session never carried the secret.
@@ -704,7 +717,8 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
               last->message == kAppSecretRequiredMessage,
           label + ": GetLastFailure() has the code and the message");
     Check(h.server->Paths() == wantPaths && h.Sleeps().empty(), label + ": one renewal, not retried");
-    Check(BodyKeys(h.Bodies().back()) == "appId,licenseKey,hwid,nonce",
+    // The session it renews is the only key a renewal adds.
+    Check(BodyKeys(h.Bodies().back()) == "appId,licenseKey,hwid,nonce,sessionToken",
           label + ": the renewal had no appSecret key (got " + h.Bodies().back() + ")");
     Check(!h.client->IsAuthenticated() && h.client->GetSessionKind() == authforge::SessionKind::None,
           label + ": session ended");
@@ -1082,7 +1096,7 @@ int main(int argc, char **argv) {
   {
     for (const char *code : {"revoked", "expired", "hwid_mismatch", "blocked", "session_expired",
                              "malformed_request", "app_disabled", "invalid_app", "app_secret_required",
-                             "signature_mismatch"}) {
+                             "signature_mismatch", "kill_switch", "signed_out"}) {
       Check(!authforge::IsTransientErrorCode(code), std::string(code) + " is definitive");
       Check(AuthForgeError(code).isFatal(), std::string(code) + " AuthForgeError isFatal");
     }
@@ -1097,6 +1111,32 @@ int main(int argc, char **argv) {
     const AuthForgeError withMessage("network_error", "url_error: boom");
     Check(withMessage.code() == "network_error" && std::string(withMessage.what()) == "url_error: boom",
           "AuthForgeError keeps code and message");
+    Check(withMessage.killSwitchMessage().empty() && AuthForgeError("kill_switch").killSwitchMessage().empty(),
+          "AuthForgeError has no kill switch message unless it is given one");
+    const AuthForgeError killed("kill_switch", "kill_switch: Closed.", "Closed.");
+    Check(killed.code() == "kill_switch" && std::string(killed.what()) == "kill_switch: Closed." &&
+              killed.killSwitchMessage() == "Closed." && killed.isFatal(),
+          "AuthForgeError keeps the kill switch message");
+    const AuthForgeError copied(killed);
+    Check(copied.killSwitchMessage() == "Closed." && copied.code() == "kill_switch",
+          "a copy of an AuthForgeError keeps the kill switch message");
+    // The two codes are known server codes; they are reported only from a
+    // signed refusal (tests/signed_response_test.cpp).
+    {
+      Harness h;
+      Check(Access::KnownServerError(*h.client, "kill_switch") && Access::KnownServerError(*h.client, "signed_out"),
+            "kill_switch and signed_out are known server codes");
+      // A renewal names the session it renews; without one the key is left
+      // out, never sent empty.
+      const std::string with = Access::RenewalBody(*h.client, "KEY-0000", "nonce-1", "tok.en");
+      const std::string without = Access::RenewalBody(*h.client, "KEY-0000", "nonce-1", "");
+      Check(with == "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
+                    "\"hwid\":\"hwid-test\",\"nonce\":\"nonce-1\",\"sessionToken\":\"tok.en\"}",
+            "renewal body with a session token (got " + with + ")");
+      Check(without == "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
+                       "\"hwid\":\"hwid-test\",\"nonce\":\"nonce-1\"}",
+            "renewal body without a session token has no sessionToken key (got " + without + ")");
+    }
   }
 
   // 2. Definitive codes, as non-2xx and as a 200 failed body.
@@ -1586,7 +1626,10 @@ int main(int argc, char **argv) {
               bodies[1].find("\"licenseKey\":\"KEY-SEED\"") != std::string::npos &&
               bodies[1].find("\"hwid\":\"hwid-test\"") != std::string::npos &&
               bodies[1].find("\"nonce\":\"nonce-validate-001\"") != std::string::npos &&
-              bodies[1].find("sessionToken") == std::string::npos && bodies[1].find("ttlSeconds") == std::string::npos,
+              // The session being renewed: the token the check-in before it showed.
+              bodies[1].find("\"sessionToken\":\"session.seed.token\"") != std::string::npos &&
+              bodies[0].find("\"sessionToken\":\"session.seed.token\"") != std::string::npos &&
+              bodies[1].find("ttlSeconds") == std::string::npos,
           "online renew: renewal body (got " + (bodies.size() == 2 ? bodies[1] : std::string()) + ")");
   }
   {

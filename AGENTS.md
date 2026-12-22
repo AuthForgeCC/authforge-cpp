@@ -103,7 +103,7 @@ Setters and accessors:
 | `SetAppVersion(const std::string&)` | none | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Call before `Login()`; without it nothing is sent. |
 | `SetOnMessage(std::function<void(const AppMessage &)>)` | none | Receives each new message you wrote to your users in the dashboard. Call before `Login()`. |
 | `SetMessageStatePath(const std::string&)` | a file in the user's data folder | The file in which the SDK remembers which show-once messages were delivered. By default one file per app in the user's own data folder; `SetMessageStatePath("")` writes no file, and such a message then comes once per start. Call before `Login()`. |
-| `GetLastFailure()` | none | `std::optional<authforge::AuthForgeFailure>` (`reason`, `code`, `message`), recorded with or without `onFailure`; cleared by a successful `Login`, `LoginFromFile` or `ActivateOffline` |
+| `GetLastFailure()` | none | `std::optional<authforge::AuthForgeFailure>` (`reason`, `code`, `message`, `killSwitchMessage`), recorded with or without `onFailure`; cleared by a successful `Login`, `LoginFromFile` or `ActivateOffline` |
 | `GetHwidSource()` | | `"machine-id"`, `"legacy"` (no OS machine id could be read; the reason is printed to `std::cerr` at construction) or `"override"` |
 
 Session lifetime: the signed expiry minus the signed timestamp, counted from receipt on a monotonic clock and the wall clock, whichever has advanced more; setting the clock back does not extend a session, and time asleep counts. `IsAuthenticated()` turns `false` as soon as it is over.
@@ -156,7 +156,7 @@ The old string-mode constructors still work and behave exactly as before, but th
 
 ## Error codes the server can return
 
-Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, demo_quota_exceeded, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error, and from `/auth/offline/activate`: offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unknown snake_case codes are passed through unchanged.
+Full set: invalid_app, app_secret_required, invalid_key, expired, revoked, hwid_mismatch, no_credits, demo_quota_exceeded, app_burn_cap_reached, blocked, rate_limited, replay_detected, app_disabled, session_expired, revoke_requires_session, bad_request, malformed_request, system_error, kill_switch and signed_out (only from a signed refusal, see the notes), and from `/auth/offline/activate`: offline_activation_disabled, offline_activation_requires_perpetual, offline_activation_requires_seats, offline_activation_limit_reached. Unknown snake_case codes are passed through unchanged.
 
 Non-2xx responses with a JSON body surface the clean code on both `Login` and check-ins (`exc->what()` is `invalid_key`, not `http_error_401: {...}`). Only non-JSON error pages become `http_error_<status>`.
 
@@ -164,6 +164,7 @@ Notes:
 - `replay_detected` comes from `/auth/validate` and `/auth/renew` (renewal runs validate's checks). `rate_limited` can be returned by `/auth/validate`, `/auth/renew` and `/auth/heartbeat` (heartbeat is license-limited at 6/min and has no app-layer IP limit).
 - `app_burn_cap_reached` means the app's configured credit burn cap is hit; `revoke_requires_session` means a pre-session self-ban tried to revoke a license (only session-authenticated self-ban can revoke).
 - `session_expired` is reported when a session's lifetime is over and it was not renewed (renewal off, or the renewal failed); the session is cleared and the app must activate online again. A check-in answered `session_expired` is renewed first when renewal is on.
+- `kill_switch` (the app's owner switched the app off for its users) and `signed_out` ("sign out everywhere" on the license; a new `Login()` works) are reported only from a refusal the server signed for this very request. Both are definitive. `killSwitchMessage()` of the `AuthForgeError` (also `GetLastFailure()->killSwitchMessage` and `ValidateLicenseResult::killSwitchMessage`) is the owner's text for the app's users, or empty. An answer that carries either code without a valid signature is `unexpected_response` (transient) and ends no session.
 
 ## Common patterns
 
@@ -262,13 +263,30 @@ if (client.Login(licenseKey) && client.IsUpdateRequired() == authforge::UpdateCh
 
 `SetOnMessage` gets each message once per client, before the login call returns or from a background check. The SDK remembers delivered show-once messages in a file of its own in the user's data folder; `SetMessageStatePath` names another one, and `SetMessageStatePath("")` writes none. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `UpdateCheck::Unknown` when the SDK cannot tell (no session, or `SetAppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
 
+### Kill switch (only when asked)
+
+The app's owner can switch the app off for everyone in the dashboard, with a short message. The SDK reports it; the app decides what to do:
+
+```cpp
+[&shutdownRequested](const std::string &reason, const std::exception *exc) {
+  const auto *e = dynamic_cast<const authforge::AuthForgeError *>(exc);
+  if (e != nullptr && e->code() == "kill_switch") {
+    const std::string &text = e->killSwitchMessage(); // plain text; empty when the owner wrote none
+    PostToUiThread([text] { ShowNotice(text.empty() ? "This app is not available at the moment." : text); });
+    shutdownRequested = true; // the SDK never ends the process for this
+  }
+}
+```
+
+It arrives at the next `Login()`, refresh or renewal in the default mode (at most one session lifetime later), and within one `heartbeatInterval` with `authforge::OnlineHeartbeat::On`. An offline file never learns of it.
+
 ### Failure handling
 
 `onFailure(reason, exc)` receives `reason` = `login_failed`, `heartbeat_failed` or `offline_login_failed`, and `GetLastFailure()` keeps the last one (`reason`, `code`, `message`) with or without a callback. Nothing exits the process unless `SetExitOnFailure(true)` is called. There is no `network_error` reason: network failures arrive as `heartbeat_failed` / `login_failed` with code `network_error` or `timeout`. For online APIs `exc` is an `authforge::AuthForgeError` with `code()`, `isTransient()` and `isFatal()`; for server codes `exc->what()` equals the code, except for a `rate_limited` answer that says which limit was hit and for `app_secret_required`, whose `what()` also says what to change (both below). `authforge::IsTransientErrorCode(code)` gives the same classification.
 
 | Class | Codes | Background check behavior |
 |-------|-------|---------------------------|
-| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, plus (from `ActivateOffline()` only) `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected` | Session cleared (`Logout()`) before `onFailure`; `IsAuthenticated()` is `false`; check-ins stop |
+| Definitive | `revoked`, `expired`, `hwid_mismatch`, `blocked`, `session_expired`, `malformed_request`, `app_disabled`, `invalid_app`, `app_secret_required`, `signature_mismatch`, `kill_switch`, `signed_out`, plus (from `ActivateOffline()` only) `offline_activation_disabled`, `offline_activation_requires_perpetual`, `offline_activation_requires_seats`, `offline_activation_limit_reached`, `offline_file_rejected` | Session cleared (`Logout()`) before `onFailure`; `IsAuthenticated()` is `false`; check-ins stop |
 | Transient | Everything else, including `rate_limited`, `system_error`, `no_credits`, `demo_quota_exceeded`, `app_burn_cap_reached`, `bad_request`, `invalid_key`, `unexpected_response`, `http_error_<status>`, `network_error`, `timeout` and unknown codes | Session kept; `onFailure` runs; check-ins continue |
 
 - A transient failure after the session's lifetime is over renews the session (renewal on); `session_expired` (definitive) is reported when the renewal fails too, or at once with renewal off. A default-mode refresh or renewal that fails transiently while lifetime is left is not reported.
@@ -293,6 +311,8 @@ Thread safety: background `onFailure` calls run on the heartbeat thread with no 
 
 ## Do NOT
 
+- Do not render `killSwitchMessage()` as HTML or Markdown, and do not exit before the user has seen it: it is plain text the app's owner wrote for them
+- Do not treat `unexpected_response` as the kill switch: an answer that claims `kill_switch` without a valid signature is a transient failure, and the SDK keeps the session
 - Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
 - Do not end the app because of `IsUpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it; pass `""`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
@@ -322,4 +342,6 @@ Thread safety: background `onFailure` calls run on the heartbeat thread with no 
 
 `hwid_vectors.json` (HWID v2 conformance: `hwid`, `normalize`, `ioreg`, `regQuery`) is generated by `authforge-node/generate_hwid_vectors.mjs` and copied unmodified into every SDK repo; `tests/hwid_vectors_test.cpp` runs it. HWID = `sha256("authforge-hwid-v2|" + appId + "|" + machineId)`; the legacy MAC + CPU + disk serial fingerprint is only the `legacy:` fallback and must not be changed (its commands run without a shell, and `tests/hwid_vectors_test.cpp` checks that they derive what 2.0.1's shell-based runner derived).
 
-`session_scenario_vectors.json` (the cross-SDK session scenarios: login, background checks, lost answers, the clocks, renewal) is generated in the Node SDK and copied unmodified into every SDK repo; `tests/session_scenarios_test.cpp` runs it against a fake server on `127.0.0.1`.
+`session_scenario_vectors.json` (the cross-SDK session scenarios: login, background checks, lost answers, the clocks, renewal, the kill switch and sign out everywhere) is generated in the Node SDK and copied unmodified into every SDK repo; `tests/session_scenarios_test.cpp` runs it against a fake server on `127.0.0.1`.
+
+`signed_failure_vectors.json` (the refusals the server signs, and the answers that only look like them) comes from the AuthForge server's tests (`platform/backend/tests/fixtures/signed-failure-vectors.json`) and is copied unmodified into every SDK repo; `tests/signed_failure_vectors_test.cpp` runs it.

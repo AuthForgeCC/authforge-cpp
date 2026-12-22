@@ -27,8 +27,11 @@ namespace authforge {
 /// True unless `code` is a definitive AuthForge verdict. Definitive codes:
 /// revoked, expired, hwid_mismatch, blocked, session_expired,
 /// malformed_request, app_disabled, invalid_app, app_secret_required (the app
-/// requires its app secret and the client has none), the self-serve offline
-/// activation refusals (offline_activation_disabled,
+/// requires its app secret and the client has none), kill_switch and
+/// signed_out (the app's owner turned on the kill switch, or signed every
+/// device out of the license; the SDK reports these two only from a refusal
+/// the server signed for the request, see AuthForgeError), the self-serve
+/// offline activation refusals (offline_activation_disabled,
 /// offline_activation_requires_perpetual, offline_activation_requires_seats,
 /// offline_activation_limit_reached) and the SDK-local signature_mismatch
 /// (also reported when a signed validate response names another HWID or
@@ -49,13 +52,33 @@ bool IsTransientErrorCode(const std::string &code);
 /// AuthForge dashboard: the app's Settings, General, App secret
 /// requirement"), and code() is still "app_secret_required". Match on code(),
 /// never on what().
+///
+/// Two codes come only from a refusal the server signed with the app's key
+/// for this very request: kill_switch (you turned on the app's kill switch in
+/// the dashboard) and signed_out (you signed every device out of the license;
+/// the license itself is still good and the next Login() works). Both are
+/// definitive. For kill_switch with a message, killSwitchMessage() is the text
+/// you wrote in the dashboard and what() is "kill_switch: " followed by it.
+/// The SDK takes the code and the text only from a signed part it has
+/// verified: an answer whose signed part does not verify, or was signed for
+/// another request, device, license or app, is unexpected_response (a
+/// transient code), and so is the code kill_switch or signed_out in an answer
+/// without a signed part.
 class AuthForgeError : public std::runtime_error {
 public:
   explicit AuthForgeError(const std::string &code) : std::runtime_error(code), code_(code) {}
   AuthForgeError(const std::string &code, const std::string &message)
       : std::runtime_error(message), code_(code) {}
+  /// The SDK builds a kill_switch error with this one; an app has no reason to.
+  AuthForgeError(const std::string &code, const std::string &message, const std::string &killSwitchMessage)
+      : std::runtime_error(message), code_(code), killSwitchMessage_(killSwitchMessage) {}
 
   const std::string &code() const noexcept { return code_; }
+  /// The message the app's owner wrote for the kill switch, as the server
+  /// signed it: plain text that may contain line breaks. Show it as text and
+  /// never render it as HTML or Markdown. Empty when the owner wrote none,
+  /// and for every code other than kill_switch.
+  const std::string &killSwitchMessage() const noexcept { return killSwitchMessage_; }
   /// Transient failures keep the session; background check-ins continue.
   bool isTransient() const { return IsTransientErrorCode(code_); }
   /// Definitive failures clear the session and stop background check-ins.
@@ -63,6 +86,7 @@ public:
 
 private:
   std::string code_;
+  std::string killSwitchMessage_;
 };
 
 /// A failure the client reported with a reason (see
@@ -77,8 +101,13 @@ struct AuthForgeFailure {
   std::string code;
   /// what() of the error (for server codes, the code itself; for a
   /// rate_limited answer that names the limit, the sentence that says so; for
-  /// app_secret_required, the code followed by what to change).
+  /// app_secret_required, the code followed by what to change; for
+  /// kill_switch with a message, "kill_switch: " followed by the message).
   std::string message;
+  /// AuthForgeError::killSwitchMessage() of the error: the text the app's
+  /// owner wrote for the kill switch. Empty when there is none, and for
+  /// every code other than kill_switch.
+  std::string killSwitchMessage;
 };
 
 struct ValidateLicenseResult {
@@ -110,10 +139,16 @@ struct ValidateLicenseResult {
   /// license was checked more than 20 times in the last minute; retry in 37
   /// seconds"), app_secret_required (which adds what to change), a
   /// signature_mismatch for another device or license, a network failure
-  /// ("url_error: ..." with what the connection reported), and unknown_error
+  /// ("url_error: ..." with what the connection reported), kill_switch with
+  /// a message ("kill_switch: " followed by it), and unknown_error
   /// (the text of an exception that is not the SDK's). Show it; match on
   /// `errorCode`. Empty when `valid` is true.
   std::string errorMessage;
+  /// When `errorCode` is kill_switch: the text the app's owner wrote for the
+  /// kill switch (AuthForgeError::killSwitchMessage()), plain text that may
+  /// contain line breaks. Empty when the owner wrote none, and for every
+  /// other code.
+  std::string killSwitchMessage;
 };
 
 /// Opt-in policy for online check-ins after a successful activation.
@@ -415,9 +450,11 @@ public:
   /// is left; one that fails transiently is not reported and the next
   /// interval tries again. A session that has run out, or a check-in answered
   /// session_expired (in either mode), is renewed with POST /auth/renew
-  /// (1 credit, like a login; it never takes a new seat). A renewal replaces
-  /// the session and both variable maps. A definitive answer ends the
-  /// session as before.
+  /// (1 credit, like a login; it never takes a new seat). The renewal sends
+  /// the session token it renews, which the server needs after "sign out
+  /// everywhere". A renewal replaces the session and both variable maps. A
+  /// definitive answer ends the session as before; a check-in answered
+  /// signed_out is one, and is not renewed.
   ///
   /// Off: no request is made for this; the session ends with session_expired
   /// at the end of its lifetime, as in 2.0.1.
@@ -614,7 +651,9 @@ public:
   /// hwid_mismatch (no free seat), the SDK-local offline_file_rejected
   /// (what() carries the verifier reason, e.g.
   /// "offline_file_rejected: bad_signature"), unexpected_response and
-  /// file_write_failed (transient).
+  /// file_write_failed (transient). While the app's kill switch is on the
+  /// code is kill_switch (from a signed refusal only), and
+  /// killSwitchMessage() holds the text for the app's users.
   OfflineActivationResult ActivateOffline(const std::string &licenseKey, const std::string &path = "");
 
 private:
@@ -676,8 +715,9 @@ private:
   /// One POST /auth/heartbeat for the session of `generation`; nothing is
   /// sent when the session changed since.
   void ServerHeartbeat(std::uint64_t generation);
-  /// One POST /auth/renew for the session of `generation`; the answer is
-  /// checked as a login answer and replaces the session.
+  /// One POST /auth/renew for the session of `generation`, with the session
+  /// token it renews; the answer is checked as a login answer and replaces
+  /// the session.
   void Renew(std::uint64_t generation);
   /// Renews from the tick and reports the outcome; `reportTransient` is true
   /// for online check-ins, which report a transient renewal failure.
@@ -697,11 +737,49 @@ private:
   /// Only a well-formed failure ({"status":"failed","error":"<code>"}) is an
   /// AuthForge verdict; any other non-success body is unexpected_response.
   static void RejectMalformedFailure(const std::string &responseJson);
+
+  /// What a failed answer has to be bound to: the license key, the device ID
+  /// and the nonce this client sent in the request it answers (after a
+  /// retry, the nonce of the attempt that was answered). For a check-in the
+  /// license key is the session's. std::nullopt: the request carried none.
+  struct RefusedRequest {
+    std::optional<std::string> licenseKey;
+    std::string hwid;
+    std::optional<std::string> nonce;
+  };
+  /// The signed part of a failed answer, as ReadSignedFailure found it.
+  struct SignedFailure {
+    enum class Kind {
+      /// The answer has no signed part.
+      Unsigned,
+      /// It verifies and is this request's: `code`, and `message` when the
+      /// payload has one.
+      Accepted,
+      /// It has a signed part that is not this request's refusal: `reason`.
+      Rejected,
+    };
+    Kind kind = Kind::Unsigned;
+    std::string code;
+    std::string message;
+    std::string reason;
+  };
+  /// Reads the signed part of an answer whose unsigned status is not a
+  /// success. Nothing is taken from the payload before its signature has
+  /// verified.
+  SignedFailure ReadSignedFailure(const std::string &responseJson, const RefusedRequest &request) const;
+  /// The error a failed answer to Login, ValidateLicense, a renewal, a
+  /// check-in or ActivateOffline becomes: the code of a signed refusal that
+  /// was accepted, unexpected_response for one that was rejected, and
+  /// ServerFailure of the unsigned answer when it has no signed part.
+  AuthForgeError FailureFrom(const std::string &responseJson, const RefusedRequest &request) const;
   /// The JSON body of a request that names a license key: appId, appSecret
   /// when the client has one (the key is left out otherwise, never sent
   /// empty), licenseKey, hwid, nonce.
   std::string BuildLicenseKeyBody(const std::string &licenseKey, const std::string &nonce) const;
-  std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const;
+  /// The body of a login, a validate-only call or a renewal. `sessionToken`
+  /// is the session a renewal renews; with "" the key is left out.
+  std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce,
+                                const std::string &sessionToken = "") const;
   std::string WithAppVersion(std::string body) const;
   /// The messages of the latest signed payload that have not ended. Caller
   /// holds lock_.
@@ -733,9 +811,12 @@ private:
   std::string PostJson(const std::string &path, const std::string &bodyJson, std::string *usedNonce = nullptr) const;
   static HttpResponse CurlPost(const std::string &url, const std::string &body, long timeoutSeconds);
   std::string ExtractServerError(const std::string &responseJson) const;
-  /// The error a failed answer becomes: ExtractServerError's code, with
-  /// RateLimitMessage's text as what() when that code is rate_limited, and
-  /// the sentence that says what to change when it is app_secret_required.
+  /// The error the unsigned part of a failed answer becomes:
+  /// ExtractServerError's code, with RateLimitMessage's text as what() when
+  /// that code is rate_limited, and the sentence that says what to change
+  /// when it is app_secret_required. kill_switch and signed_out are taken
+  /// only from a signed refusal (FailureFrom): as an unsigned code they are
+  /// unexpected_response here.
   AuthForgeError ServerFailure(const std::string &responseJson) const;
   /// what() for a rate_limited answer: which limit was hit and when its
   /// minute ends, as far as the answer says so in the expected form, else the
@@ -898,6 +979,9 @@ private:
       "bad_request",
       "malformed_request",
       "system_error",
+      // Reported only from a refusal the server signed (FailureFrom).
+      "kill_switch",
+      "signed_out",
       "offline_activation_disabled",
       "offline_activation_requires_perpetual",
       "offline_activation_requires_seats",

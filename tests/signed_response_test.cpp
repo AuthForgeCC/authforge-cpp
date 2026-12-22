@@ -4,6 +4,11 @@
 //    carries no variables, so the ones from Login must stay readable.
 // 2. A validate response is only accepted when the HWID and license key
 //    signed into it are the ones this client sent.
+// 3. The kill switch and "sign out everywhere" (AuthForge issue #110): the two
+//    refusals the server signs are reported only when the signed part verifies
+//    and is this request's; everything that only looks like one is a transient
+//    unexpected_response and ends no session. The shared cases are run by
+//    tests/signed_failure_vectors_test.cpp.
 //
 // Payloads are signed here with a throwaway Ed25519 key and served through a
 // fake transport, so no shared vector file is involved. Built with
@@ -13,7 +18,9 @@
 #include <sodium.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -52,6 +59,29 @@ struct HeartbeatTestAccess {
     std::lock_guard<std::mutex> guard(client.lock_);
     return client.SecondsLeftLocked();
   }
+  // Both clocks read `now` (seconds), which the test moves by hand.
+  static void SetClock(AuthForgeClient &client, std::shared_ptr<std::atomic<long long>> now) {
+    client.wallClock_ = [now]() { return now->load(); };
+    client.monoClock_ = [now]() { return now->load(); };
+  }
+  static void ClearOnFailure(AuthForgeClient &client) { client.onFailure_ = nullptr; }
+  // What SetExitOnFailure(true) calls in place of ending the process.
+  static void SetExit(AuthForgeClient &client, std::function<void(int)> exit) { client.exit_ = std::move(exit); }
+
+  // The reader of a signed refusal and the error its result becomes, for a
+  // request of this client that named `licenseKey` and carried `nonce`
+  // (std::nullopt: it carried none).
+  using SignedFailure = AuthForgeClient::SignedFailure;
+  static SignedFailure ReadSignedFailure(const AuthForgeClient &client, const std::string &responseJson,
+                                         const std::optional<std::string> &licenseKey,
+                                         const std::optional<std::string> &nonce) {
+    return client.ReadSignedFailure(responseJson, AuthForgeClient::RefusedRequest{licenseKey, client.hwid_, nonce});
+  }
+  static AuthForgeError FailureFrom(const AuthForgeClient &client, const std::string &responseJson,
+                                    const std::optional<std::string> &licenseKey,
+                                    const std::optional<std::string> &nonce) {
+    return client.FailureFrom(responseJson, AuthForgeClient::RefusedRequest{licenseKey, client.hwid_, nonce});
+  }
 };
 
 } // namespace authforge
@@ -85,6 +115,21 @@ std::string Base64(const unsigned char *data, std::size_t size) {
   return out;
 }
 
+// An answer with a JSON body and an HTTP status.
+Response Http(long status, const std::string &body) {
+  Response response;
+  response.transportOk = true;
+  response.status = status;
+  response.body = body;
+  return response;
+}
+
+// A failed answer: {"status":"failed","error":"<code>"<members>}. `members`
+// is further unsigned text (",\"payload\":...").
+Response Failed(long status, const std::string &code, const std::string &members = "") {
+  return Http(status, "{\"status\":\"failed\",\"error\":\"" + code + "\"" + members + "}");
+}
+
 // Stands in for the app signing key the server holds.
 class Signer {
 public:
@@ -92,20 +137,44 @@ public:
 
   std::string PublicKey() const { return Base64(publicKey_.data(), publicKey_.size()); }
 
+  // The signature the server makes: over the UTF-8 bytes of the payload
+  // string as it is sent (the base64 text).
+  std::string Sign(const std::string &payloadText) const {
+    std::array<unsigned char, crypto_sign_BYTES> signature{};
+    crypto_sign_detached(signature.data(), nullptr, reinterpret_cast<const unsigned char *>(payloadText.data()),
+                         payloadText.size(), secretKey_.data());
+    return Base64(signature.data(), signature.size());
+  }
+
+  // The payload string of an answer: base64 of the JSON.
+  static std::string Encode(const std::string &payloadJson) {
+    return Base64(reinterpret_cast<const unsigned char *>(payloadJson.data()), payloadJson.size());
+  }
+
   // A success response shaped like the server's: the signature covers the
   // UTF-8 bytes of the base64 payload string.
   Response Respond(const std::string &payloadJson) const {
-    const std::string payload =
-        Base64(reinterpret_cast<const unsigned char *>(payloadJson.data()), payloadJson.size());
-    std::array<unsigned char, crypto_sign_BYTES> signature{};
-    crypto_sign_detached(signature.data(), nullptr, reinterpret_cast<const unsigned char *>(payload.data()),
-                         payload.size(), secretKey_.data());
-    Response response;
-    response.transportOk = true;
-    response.status = 200;
-    response.body = "{\"status\":\"success\",\"payload\":\"" + payload + "\",\"signature\":\"" +
-                    Base64(signature.data(), signature.size()) + "\",\"keyId\":\"kid-local\"}";
-    return response;
+    const std::string payload = Encode(payloadJson);
+    return Http(200, "{\"status\":\"success\",\"payload\":\"" + payload + "\",\"signature\":\"" + Sign(payload) +
+                         "\",\"keyId\":\"kid-local\"}");
+  }
+
+  // A refusal shaped like the server's (public-auth/signed-failure.ts): a
+  // failed answer with the unsigned code that older SDKs know, and beside it
+  // the payload and its signature. The server answers 403 with app_disabled
+  // for the kill switch and 401 with session_expired for a sign-out.
+  Response Refuse(const std::string &payloadJson, long status = 403,
+                  const std::string &unsignedError = "app_disabled") const {
+    return RefuseWithText(Encode(payloadJson), status, unsignedError);
+  }
+
+  // The same with `payloadText` as the payload string itself, signed as it
+  // is, for a payload that is not base64 of JSON.
+  Response RefuseWithText(const std::string &payloadText, long status = 403,
+                          const std::string &unsignedError = "app_disabled") const {
+    return Failed(status, unsignedError,
+                  ",\"payload\":\"" + payloadText + "\",\"signature\":\"" + Sign(payloadText) +
+                      "\",\"keyId\":\"kid-local\"");
   }
 
   // The same answer with other unsigned text before the payload, for example
@@ -144,11 +213,33 @@ std::string Bound(const std::string &hwidJson, const std::string &licenseKeyJson
 
 std::string Quoted(const std::string &value) { return "\"" + value + "\""; }
 
+// `value` as a JSON string, with what JSON requires escaped. Bytes of 0x80
+// and above (UTF-8) are written as they are.
+std::string JsonText(const std::string &value) {
+  std::string out = "\"";
+  for (const unsigned char c : value) {
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(c));
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c < 0x20) {
+      char escaped[8];
+      std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+      out += escaped;
+    } else {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out + "\"";
+}
+
 struct Failure {
   std::string reason;
   std::string what;
   std::string code;
   bool fatal = false;
+  std::string killSwitchMessage;
 };
 
 struct Wire {
@@ -163,13 +254,14 @@ struct Session {
   std::shared_ptr<std::vector<Failure>> failures = std::make_shared<std::vector<Failure>>();
   std::unique_ptr<AuthForgeClient> client;
 
-  explicit Session(const Signer &signer, const std::string &hwidOverride = kHwid) {
+  explicit Session(const Signer &signer, const std::string &hwidOverride = kHwid,
+                   authforge::OnlineHeartbeat mode = authforge::OnlineHeartbeat::On) {
     auto recorded = failures;
     client = std::make_unique<AuthForgeClient>(
         "app-local",
         "secret-local",
         signer.PublicKey(),
-        authforge::OnlineHeartbeat::On,
+        mode,
         900,
         "http://127.0.0.1:9",
         [recorded](const std::string &reason, const std::exception *exc) {
@@ -181,6 +273,7 @@ struct Session {
           if (const auto *error = dynamic_cast<const AuthForgeError *>(exc)) {
             failure.code = error->code();
             failure.fatal = error->isFatal();
+            failure.killSwitchMessage = error->killSwitchMessage();
           }
           recorded->push_back(failure);
         },
@@ -201,6 +294,37 @@ struct Session {
   void Reply(const Response &response) {
     std::lock_guard<std::mutex> guard(wire->mutex);
     wire->reply = response;
+  }
+
+  // Answers each request from `route`, which gets the request's path
+  // ("/auth/heartbeat"); requests are recorded as before.
+  void Route(std::function<Response(const std::string &path)> route) {
+    auto shared = wire;
+    Access::SetTransport(*client, [shared, route](const std::string &url, const std::string &body, long) {
+      {
+        std::lock_guard<std::mutex> guard(shared->mutex);
+        shared->urls.push_back(url);
+        shared->bodies.push_back(body);
+      }
+      const std::size_t start = url.find("/auth/");
+      return route(start == std::string::npos ? url : url.substr(start));
+    });
+  }
+
+  // The paths of the requests so far, joined by spaces.
+  std::string Paths() {
+    std::lock_guard<std::mutex> guard(wire->mutex);
+    std::string paths;
+    for (const std::string &url : wire->urls) {
+      const std::size_t start = url.find("/auth/");
+      paths += (paths.empty() ? "" : " ") + (start == std::string::npos ? url : url.substr(start));
+    }
+    return paths;
+  }
+
+  std::vector<std::string> Bodies() {
+    std::lock_guard<std::mutex> guard(wire->mutex);
+    return wire->bodies;
   }
 
   std::string LastUrl() {
@@ -777,14 +901,50 @@ void TestValidateFieldsAreTheSignedMembers(const Signer &signer) {
   }
 }
 
-// The kill switch's signed refusal as the server writes it
-// (public-auth/signed-failure.ts) for a request that named this license key,
+constexpr const char *kWithdrawn = "This version has been withdrawn.";
+
+// The payload of a signed refusal as the server writes it
+// (public-auth/signed-failure.ts), in its order. Each member is JSON text;
+// std::nullopt leaves the member out. The defaults are the kill switch with a
+// message, for a request of this test's app, license key, device ID and nonce.
+struct Refusal {
+  std::optional<std::string> status = Quoted("failed");
+  std::optional<std::string> error = Quoted("kill_switch");
+  std::optional<std::string> message = Quoted(kWithdrawn);
+  std::optional<std::string> appId = Quoted("app-local");
+  std::optional<std::string> licenseKey = Quoted(kLicenseKey);
+  std::optional<std::string> hwid = Quoted(kHwid);
+  std::optional<std::string> nonce = Quoted(kNonce);
+  // Further members, written last (",\"extra\":{...}").
+  std::string more;
+
+  std::string Json() const {
+    std::string json;
+    const auto add = [&json](const char *name, const std::optional<std::string> &value) {
+      if (value.has_value()) {
+        json += (json.empty() ? "{\"" : ",\"") + std::string(name) + "\":" + *value;
+      }
+    };
+    add("status", status);
+    add("error", error);
+    add("message", message);
+    add("appId", appId);
+    add("licenseKey", licenseKey);
+    add("hwid", hwid);
+    add("nonce", nonce);
+    add("timestamp", Quoted("2026-12-15T12:00:00.000Z"));
+    add("requestId", Quoted("00000000-0000-4000-8000-000000000001"));
+    return json + more + "}";
+  }
+};
+
+// The kill switch's signed refusal for a request that named this license key,
 // device ID and nonce.
 std::string KillSwitchPayload(const std::string &licenseKey, const std::string &hwid) {
-  return "{\"status\":\"failed\",\"error\":\"kill_switch\",\"message\":\"This version has been withdrawn.\","
-         "\"appId\":\"app-local\",\"licenseKey\":\"" + licenseKey + "\",\"hwid\":\"" + hwid + "\",\"nonce\":\"" +
-         kNonce + "\",\"timestamp\":\"2026-12-15T12:00:00.000Z\","
-         "\"requestId\":\"00000000-0000-4000-8000-000000000001\"}";
+  Refusal refusal;
+  refusal.licenseKey = Quoted(licenseKey);
+  refusal.hwid = Quoted(hwid);
+  return refusal.Json();
 }
 
 // Login and ValidateLicense must both refuse the answer with `code`, as a
@@ -934,6 +1094,729 @@ void TestSignedRefusalIsNeverASession(const Signer &signer) {
           "renewal: reported once as the transient unexpected_response");
   }
 }
+
+// P1-21b (AuthForge issue #110): the kill switch and "sign out everywhere".
+
+using Kind = Access::SignedFailure::Kind;
+
+constexpr const char *kIncomplete = "the refusal's signed part is incomplete";
+constexpr const char *kDoesNotVerify = "the refusal's signature does not verify";
+constexpr const char *kNotARefusal = "the signed payload is not a refusal";
+constexpr const char *kNotThisRequest = "the signed refusal is not for this request";
+
+std::string KindName(Kind kind) {
+  switch (kind) {
+  case Kind::Unsigned:
+    return "unsigned";
+  case Kind::Accepted:
+    return "accepted";
+  case Kind::Rejected:
+    return "rejected";
+  }
+  return "?";
+}
+
+// A session of `lifetime` seconds issued at kSessionIssued, for this test's
+// device and license key.
+constexpr long long kSessionIssued = 1796083200; // 2026-12-01T00:00:00Z
+
+std::string SessionPayload(const std::string &sessionToken, long long lifetime = 3600) {
+  return "{\"sessionToken\":\"" + sessionToken + "\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"expiresIn\":" +
+         std::to_string(kSessionIssued + lifetime) + ",\"nonce\":\"" + kNonce + "\"" +
+         Bound(Quoted(kHwid), Quoted(kLicenseKey)) + "}";
+}
+
+// The reader finds the answer rejected for `reason`, and the error it becomes
+// is the transient unexpected_response that says so. `licenseKey` and `nonce`
+// are the request's.
+void ExpectRejectedRefusal(const std::string &label, Session &s, const Response &reply, const std::string &reason,
+                           const std::optional<std::string> &licenseKey = std::string(kLicenseKey),
+                           const std::optional<std::string> &nonce = std::string(kNonce)) {
+  const Access::SignedFailure read = Access::ReadSignedFailure(*s.client, reply.body, licenseKey, nonce);
+  Check(read.kind == Kind::Rejected, label + ": rejected (got " + KindName(read.kind) + ")");
+  Check(read.reason == reason, label + ": because \"" + reason + "\" (got \"" + read.reason + "\")");
+  Check(read.code.empty() && read.message.empty(), label + ": nothing is taken from the payload");
+  const AuthForgeError failure = Access::FailureFrom(*s.client, reply.body, licenseKey, nonce);
+  Check(failure.code() == "unexpected_response", label + ": unexpected_response (got " + failure.code() + ")");
+  Check(failure.isTransient(), label + ": transient");
+  Check(failure.killSwitchMessage().empty(), label + ": no kill switch message");
+  Check(failure.what() == "unexpected_response: " + reason, label + ": what() (got " + failure.what() + ")");
+}
+
+// The reader accepts the answer with `code` and `message`.
+void ExpectAcceptedRefusal(const std::string &label, Session &s, const Response &reply, const std::string &code,
+                           const std::string &message,
+                           const std::optional<std::string> &licenseKey = std::string(kLicenseKey),
+                           const std::optional<std::string> &nonce = std::string(kNonce)) {
+  const Access::SignedFailure read = Access::ReadSignedFailure(*s.client, reply.body, licenseKey, nonce);
+  Check(read.kind == Kind::Accepted, label + ": accepted (got " + KindName(read.kind) + ", " + read.reason + ")");
+  Check(read.code == code, label + ": code " + code + " (got " + read.code + ")");
+  Check(read.message == message, label + ": message (got \"" + read.message + "\")");
+  const AuthForgeError failure = Access::FailureFrom(*s.client, reply.body, licenseKey, nonce);
+  Check(failure.code() == code, label + ": reported as " + code + " (got " + failure.code() + ")");
+  // The message belongs to the kill switch alone.
+  const std::string shown = code == "kill_switch" ? message : std::string();
+  Check(failure.killSwitchMessage() == shown, label + ": killSwitchMessage() (got \"" + failure.killSwitchMessage() + "\")");
+  Check(failure.what() == (shown.empty() ? code : code + ": " + shown), label + ": what() (got " + failure.what() + ")");
+}
+
+// The reader of a signed refusal, case by case.
+void TestReadSignedFailure(const Signer &signer) {
+  Session s(signer);
+  const Signer other;
+  const auto with = [](const std::function<void(Refusal &)> &edit) {
+    Refusal refusal;
+    edit(refusal);
+    return refusal.Json();
+  };
+
+  // The server's two refusals.
+  ExpectAcceptedRefusal("reader: kill switch with a message", s, signer.Refuse(Refusal().Json()), "kill_switch",
+                        kWithdrawn);
+  ExpectAcceptedRefusal("reader: kill switch without a message", s,
+                        signer.Refuse(with([](Refusal &r) { r.message.reset(); })), "kill_switch", "");
+  ExpectAcceptedRefusal("reader: signed out", s,
+                        signer.Refuse(with([](Refusal &r) {
+                                        r.error = Quoted("signed_out");
+                                        r.message.reset();
+                                      }),
+                                      401, "session_expired"),
+                        "signed_out", "");
+  // The unsigned code beside a refusal that was accepted is ignored.
+  ExpectAcceptedRefusal("reader: another unsigned code beside it", s, signer.Refuse(Refusal().Json(), 400, "invalid_key"),
+                        "kill_switch", kWithdrawn);
+  // A message on any other signed code is read and not reported.
+  ExpectAcceptedRefusal("reader: a message on signed_out", s,
+                        signer.Refuse(with([](Refusal &r) { r.error = Quoted("signed_out"); })), "signed_out",
+                        kWithdrawn);
+  // A payload the server wrote with spaces and line breaks is the same payload.
+  ExpectAcceptedRefusal("reader: a payload with whitespace", s,
+                        signer.Refuse(" {\n  \"status\" : \"failed\",\n  \"error\" : \"kill_switch\",\n  \"appId\" : "
+                                      "\"app-local\",\n  \"licenseKey\" : \"" + std::string(kLicenseKey) +
+                                      "\",\n  \"hwid\" : \"" + kHwid + "\",\n  \"nonce\" : \"" + kNonce + "\"\n}\n"),
+                        "kill_switch", "");
+
+  // The message: a non-empty string, decoded to UTF-8; anything else is none.
+  {
+    const std::string text = "Line one\nShe said \"stop\" \\ caf\xC3\xA9 \xF0\x9F\x98\x80"; // e-acute, U+1F600
+    ExpectAcceptedRefusal("reader: message, short escapes and UTF-8 bytes", s,
+                          signer.Refuse(with([&text](Refusal &r) { r.message = JsonText(text); })), "kill_switch", text);
+    ExpectAcceptedRefusal(
+        "reader: message, unicode escapes and a surrogate pair", s,
+        signer.Refuse(with([](Refusal &r) {
+          r.message = "\"Line one\\u000aShe said \\u0022stop\\u0022 \\u005c caf\\u00e9 \\ud83d\\ude00\"";
+        })),
+        "kill_switch", text);
+    for (const char *none : {"\"\"", "7", "null", "true", "[\"text\"]", "{\"text\":\"x\"}"}) {
+      ExpectAcceptedRefusal(std::string("reader: message ") + none + " is no message", s,
+                            signer.Refuse(with([none](Refusal &r) { r.message = none; })), "kill_switch", "");
+    }
+    // Half a surrogate pair has no UTF-8 form: the kill switch is still the
+    // seller's, signed for this request, and it is reported without a text.
+    ExpectAcceptedRefusal("reader: a message that cannot be decoded is no message", s,
+                          signer.Refuse(with([](Refusal &r) { r.message = "\"half \\ud83d\""; })), "kill_switch", "");
+  }
+
+  // The signed status must be exactly "failed".
+  for (const char *status : {"\"FAILED\"", "\"Failed\"", "\" failed\"", "\"failed \"", "\"success\"", "\"\"", "1",
+                             "true", "null"}) {
+    ExpectRejectedRefusal(std::string("reader: signed status ") + status, s,
+                          signer.Refuse(with([status](Refusal &r) { r.status = status; })), kNotARefusal);
+  }
+  ExpectRejectedRefusal("reader: no signed status", s, signer.Refuse(with([](Refusal &r) { r.status.reset(); })),
+                        kNotARefusal);
+
+  // The signed error must be a code: ^[a-z][a-z0-9_]{0,63}$.
+  for (const std::string &error :
+       {std::string("\"Kill_switch\""), std::string("\"KILL_SWITCH\""), std::string("\" kill_switch\""),
+        std::string("\"kill_switch \""), std::string("\"kill-switch\""), std::string("\"9lives\""),
+        std::string("\"_kill\""), std::string("\"\""), std::string("\"kill_switch\\n\""), std::string("7"),
+        std::string("null"), std::string("[\"kill_switch\"]"), Quoted(std::string(65, 'a'))}) {
+    ExpectRejectedRefusal("reader: signed error " + error.substr(0, 24), s,
+                          signer.Refuse(with([&error](Refusal &r) { r.error = error; })), kNotARefusal);
+  }
+  ExpectRejectedRefusal("reader: no signed error", s, signer.Refuse(with([](Refusal &r) { r.error.reset(); })),
+                        kNotARefusal);
+  // A code the SDK does not know is passed on as it is.
+  ExpectAcceptedRefusal("reader: a code of 64 characters", s,
+                        signer.Refuse(with([](Refusal &r) {
+                          r.error = Quoted(std::string(64, 'a'));
+                          r.message.reset();
+                        })),
+                        std::string(64, 'a'), "");
+  ExpectAcceptedRefusal("reader: a code of one letter", s,
+                        signer.Refuse(with([](Refusal &r) {
+                          r.error = Quoted("a");
+                          r.message.reset();
+                        })),
+                        "a", "");
+
+  // The app, the license key and the device: strings, compared exactly.
+  for (const char *appId : {"\"app-other\"", "\"APP-LOCAL\"", "\"app-local \"", "\"app\"", "\"\"", "7", "null"}) {
+    ExpectRejectedRefusal(std::string("reader: appId ") + appId, s,
+                          signer.Refuse(with([appId](Refusal &r) { r.appId = appId; })), kNotThisRequest);
+  }
+  ExpectRejectedRefusal("reader: no appId", s, signer.Refuse(with([](Refusal &r) { r.appId.reset(); })),
+                        kNotThisRequest);
+  for (const char *key : {"\"KEY-OF-THE-BUYER\"", "\"key-local-0001\"", "\"KEY-LOCAL\"", "\"KEY-LOCAL-0001 \"", "\"\"",
+                          "7", "null"}) {
+    ExpectRejectedRefusal(std::string("reader: licenseKey ") + key, s,
+                          signer.Refuse(with([key](Refusal &r) { r.licenseKey = key; })), kNotThisRequest);
+  }
+  ExpectRejectedRefusal("reader: no licenseKey", s, signer.Refuse(with([](Refusal &r) { r.licenseKey.reset(); })),
+                        kNotThisRequest);
+  for (const char *hwid : {"\"hwid-of-the-buyer\"", "\"HWID-LOCAL\"", "\"hwid-local \"", "\"\"", "7", "null",
+                           "\"\\ud800\""}) {
+    ExpectRejectedRefusal(std::string("reader: hwid ") + hwid, s,
+                          signer.Refuse(with([hwid](Refusal &r) { r.hwid = hwid; })), kNotThisRequest);
+  }
+  ExpectRejectedRefusal("reader: no hwid", s, signer.Refuse(with([](Refusal &r) { r.hwid.reset(); })), kNotThisRequest);
+  // The request is what this client sent: another license key in the
+  // request, or a request of a client that holds none, is not this answer's.
+  ExpectRejectedRefusal("reader: the request named another license key", s, signer.Refuse(Refusal().Json()),
+                        kNotThisRequest, std::string("KEY-OF-THE-BUYER"));
+  ExpectRejectedRefusal("reader: the request named no license key", s, signer.Refuse(Refusal().Json()), kNotThisRequest,
+                        std::nullopt);
+  ExpectRejectedRefusal("reader: no license key on either side", s,
+                        signer.Refuse(with([](Refusal &r) { r.licenseKey.reset(); })), kNotThisRequest, std::nullopt);
+
+  // The nonce of a request that carried one: a string equal to it.
+  for (const char *nonce : {"\"nonce-local-002\"", "\"NONCE-LOCAL-001\"", "\"nonce-local-001 \"", "\" nonce-local-001\"",
+                            "\"nonce-local\"", "\"\"", "7", "null", "true", "[\"nonce-local-001\"]"}) {
+    ExpectRejectedRefusal(std::string("reader: nonce ") + nonce, s,
+                          signer.Refuse(with([nonce](Refusal &r) { r.nonce = nonce; })), kNotThisRequest);
+  }
+  ExpectRejectedRefusal("reader: no nonce for a request that carried one", s,
+                        signer.Refuse(with([](Refusal &r) { r.nonce.reset(); })), kNotThisRequest);
+  ExpectRejectedRefusal("reader: an answer to an earlier request", s, signer.Refuse(Refusal().Json()), kNotThisRequest,
+                        std::string(kLicenseKey), std::string("nonce-local-002"));
+
+  // A request that carried no nonce accepts only a payload without the
+  // member: one that has it, whatever its value or type, answers another
+  // request. (The SDK sends a nonce with every request; the server leaves the
+  // member out only for a check-in that sent none.)
+  ExpectAcceptedRefusal("reader: no nonce on either side", s, signer.Refuse(with([](Refusal &r) { r.nonce.reset(); })),
+                        "kill_switch", kWithdrawn, std::string(kLicenseKey), std::nullopt);
+  for (const char *nonce : {"\"nonce-local-001\"", "\"\"", "null", "7", "false"}) {
+    ExpectRejectedRefusal(std::string("reader: nonce ") + nonce + " for a request without one", s,
+                          signer.Refuse(with([nonce](Refusal &r) { r.nonce = nonce; })), kNotThisRequest,
+                          std::string(kLicenseKey), std::nullopt);
+  }
+  // An empty nonce in the request is a nonce: it is not "none".
+  ExpectRejectedRefusal("reader: no nonce for a request with an empty one", s,
+                        signer.Refuse(with([](Refusal &r) { r.nonce.reset(); })), kNotThisRequest,
+                        std::string(kLicenseKey), std::string());
+
+  // Members are the payload's own members. A name inside another member, or
+  // a value that spells a name, is not the member (FIX-10, #221).
+  ExpectRejectedRefusal("reader: a nonce only inside another member", s,
+                        signer.Refuse(with([](Refusal &r) {
+                          r.nonce.reset();
+                          r.more = ",\"extra\":{\"nonce\":\"" + std::string(kNonce) + "\"}";
+                        })),
+                        kNotThisRequest);
+  ExpectAcceptedRefusal("reader: a nonce inside another member is no nonce member", s,
+                        signer.Refuse(with([](Refusal &r) {
+                          r.nonce.reset();
+                          r.more = ",\"extra\":{\"nonce\":\"" + std::string(kNonce) + "\"}";
+                        })),
+                        "kill_switch", kWithdrawn, std::string(kLicenseKey), std::nullopt);
+  ExpectRejectedRefusal("reader: a message that writes a nonce member", s,
+                        signer.Refuse(with([](Refusal &r) {
+                          r.nonce.reset();
+                          r.message = JsonText("\",\"nonce\":\"" + std::string(kNonce) + "\",\"x\":\"");
+                        })),
+                        kNotThisRequest);
+  ExpectRejectedRefusal("reader: a status and an error only inside another member", s,
+                        signer.Refuse(with([](Refusal &r) {
+                          r.status.reset();
+                          r.error.reset();
+                          r.more = ",\"extra\":{\"status\":\"failed\",\"error\":\"kill_switch\"}";
+                        })),
+                        kNotARefusal);
+  {
+    // The license key is the text nonce and the device ID is the request's
+    // nonce. The payload has no nonce member; a search for "nonce" in its
+    // text finds the key's value and takes the device ID for the nonce.
+    Session named(signer, kNonce);
+    const std::string payload = with([](Refusal &r) {
+      r.licenseKey = Quoted("nonce");
+      r.hwid = Quoted(kNonce);
+      r.nonce.reset();
+    });
+    ExpectRejectedRefusal("reader: key nonce, device ID the nonce, no nonce member", named, signer.Refuse(payload),
+                          kNotThisRequest, std::string("nonce"));
+    const authforge::ValidateLicenseResult validated = [&]() {
+      named.Reply(signer.Refuse(payload));
+      return named.client->ValidateLicense("nonce");
+    }();
+    Check(validated.errorCode == "unexpected_response" && validated.killSwitchMessage.empty(),
+          "reader: key nonce, device ID the nonce: ValidateLicense is unexpected_response (got " +
+              validated.errorCode + ")");
+  }
+  {
+    // The other way round: values that spell member names do not hide the
+    // members of a genuine refusal.
+    Session named(signer, "nonce");
+    const Response genuine = signer.Refuse(with([](Refusal &r) {
+      r.message = Quoted("error");
+      r.licenseKey = Quoted("hwid");
+      r.hwid = Quoted("nonce");
+    }));
+    ExpectAcceptedRefusal("reader: message error, key hwid, device ID nonce", named, genuine, "kill_switch", "error",
+                          std::string("hwid"));
+    named.Reply(genuine);
+    const authforge::ValidateLicenseResult validated = named.client->ValidateLicense("hwid");
+    Check(validated.errorCode == "kill_switch" && validated.killSwitchMessage == "error",
+          "reader: message error, key hwid, device ID nonce: ValidateLicense is kill_switch (got " +
+              validated.errorCode + ")");
+  }
+  {
+    // Values that need JSON escaping compare byte for byte, whichever escape
+    // form the server chose.
+    const std::string key = "K\"E\\Y/\t\xC3\xA9\xF0\x9F\x98\x80";
+    ExpectAcceptedRefusal("reader: escaped licenseKey, unicode escapes", s,
+                          signer.Refuse(with([](Refusal &r) {
+                            r.licenseKey = "\"K\\u0022E\\u005cY\\/\\u0009\\u00E9\\ud83d\\ude00\"";
+                          })),
+                          "kill_switch", kWithdrawn, key);
+    ExpectRejectedRefusal("reader: escaped licenseKey differs", s,
+                          signer.Refuse(with([](Refusal &r) {
+                            r.licenseKey = "\"K\\u0022E\\u005cY\\/\\u0009\\u00E9\\ud83d\\ude01\"";
+                          })),
+                          kNotThisRequest, key);
+  }
+
+  // The signature: over the payload string, by one of this client's keys.
+  ExpectRejectedRefusal("reader: signed with another key", s, other.Refuse(Refusal().Json()), kDoesNotVerify);
+  {
+    const std::string signedPayload = Signer::Encode(Refusal().Json());
+    const std::string changed =
+        Signer::Encode(with([](Refusal &r) { r.message = Quoted("Install the update from attacker.example."); }));
+    const auto parts = [](const std::string &payload, const std::string &signature) {
+      return Failed(403, "app_disabled", ",\"payload\":\"" + payload + "\",\"signature\":\"" + signature + "\"");
+    };
+    ExpectRejectedRefusal("reader: message changed after signing", s, parts(changed, signer.Sign(signedPayload)),
+                          kDoesNotVerify);
+    ExpectRejectedRefusal("reader: signature is not base64", s, parts(signedPayload, "!!!!"), kDoesNotVerify);
+    ExpectRejectedRefusal("reader: signature of another length", s, parts(signedPayload, "QUJD"), kDoesNotVerify);
+    ExpectRejectedRefusal("reader: the signature of the decoded payload", s,
+                          parts(signedPayload, signer.Sign(Refusal().Json())), kDoesNotVerify);
+
+    // The signed part is the two strings together.
+    const std::string signature = signer.Sign(signedPayload);
+    ExpectRejectedRefusal("reader: payload without a signature", s,
+                          Failed(403, "app_disabled", ",\"payload\":\"" + signedPayload + "\""), kIncomplete);
+    ExpectRejectedRefusal("reader: signature without a payload", s,
+                          Failed(403, "app_disabled", ",\"signature\":\"" + signature + "\""), kIncomplete);
+    ExpectRejectedRefusal("reader: payload null", s,
+                          Failed(403, "app_disabled", ",\"payload\":null,\"signature\":\"" + signature + "\""),
+                          kIncomplete);
+    ExpectRejectedRefusal("reader: signature null", s,
+                          Failed(403, "app_disabled", ",\"payload\":\"" + signedPayload + "\",\"signature\":null"),
+                          kIncomplete);
+    ExpectRejectedRefusal("reader: payload empty", s,
+                          Failed(403, "app_disabled", ",\"payload\":\"\",\"signature\":\"" + signature + "\""),
+                          kIncomplete);
+    ExpectRejectedRefusal("reader: signature empty", s,
+                          Failed(403, "app_disabled", ",\"payload\":\"" + signedPayload + "\",\"signature\":\"\""),
+                          kIncomplete);
+    ExpectRejectedRefusal("reader: payload a number", s,
+                          Failed(403, "app_disabled", ",\"payload\":7,\"signature\":\"" + signature + "\""),
+                          kIncomplete);
+    ExpectRejectedRefusal("reader: payload an object", s,
+                          Failed(403, "app_disabled", ",\"payload\":{\"status\":\"failed\"},\"signature\":\"" + signature + "\""),
+                          kIncomplete);
+    ExpectRejectedRefusal("reader: signature a number", s,
+                          Failed(403, "app_disabled", ",\"payload\":\"" + signedPayload + "\",\"signature\":7"),
+                          kIncomplete);
+  }
+
+  // A payload that verifies and is no JSON object, or no refusal.
+  ExpectRejectedRefusal("reader: a payload that is not base64", s, signer.RefuseWithText("%%%%"), kNotARefusal);
+  for (const char *payload :
+       {"7", "null", "\"failed\"", "[{\"status\":\"failed\",\"error\":\"kill_switch\"}]", "{", "{}", " ",
+        "{\"status\":\"failed\",\"error\":\"kill_switch\"", "{\"status\":\"failed\",\"error\":\"kill_switch\",}",
+        "{\"status\":\"failed\" \"error\":\"kill_switch\"}", "{status:\"failed\",\"error\":\"kill_switch\"}"}) {
+    ExpectRejectedRefusal(std::string("reader: payload ") + payload, s, signer.Refuse(payload), kNotARefusal);
+  }
+  ExpectRejectedRefusal("reader: text after the payload's object", s, signer.Refuse(Refusal().Json() + " x"),
+                        kNotARefusal);
+  ExpectRejectedRefusal("reader: two objects", s, signer.Refuse(Refusal().Json() + Refusal().Json()), kNotARefusal);
+  ExpectRejectedRefusal("reader: a session payload", s, signer.Refuse(Payload("session.login.token")), kNotARefusal);
+
+  // No signed part at all: the unsigned code, as before 3.2.0.
+  for (const char *members : {"", ",\"payload\":null,\"signature\":null", ",\"payload\":null", ",\"keyId\":\"kid-local\""}) {
+    const std::string label = std::string("reader: no signed part (") + members + ")";
+    const Response plain = Failed(403, "app_disabled", members);
+    const Access::SignedFailure read = Access::ReadSignedFailure(*s.client, plain.body, std::string(kLicenseKey),
+                                                                 std::string(kNonce));
+    Check(read.kind == Kind::Unsigned, label + ": unsigned (got " + KindName(read.kind) + ")");
+    const AuthForgeError failure =
+        Access::FailureFrom(*s.client, plain.body, std::string(kLicenseKey), std::string(kNonce));
+    Check(failure.code() == "app_disabled" && failure.isFatal() && failure.killSwitchMessage().empty() &&
+              std::string(failure.what()) == "app_disabled",
+          label + ": app_disabled, definitive, as before (got " + failure.what() + ")");
+  }
+  // The two codes that only a signed refusal may carry.
+  // They are refused however the unsigned code is written, because the SDK
+  // reads an unsigned code without regard to case and surrounding spaces.
+  for (const auto &[written, code] : std::vector<std::pair<std::string, std::string>>{
+           {"kill_switch", "kill_switch"},
+           {"signed_out", "signed_out"},
+           {" KILL_SWITCH ", "kill_switch"},
+           {"Signed_Out", "signed_out"}}) {
+    const std::string label = "reader: unsigned code \"" + written + "\"";
+    const Response plain = Failed(403, written);
+    const Access::SignedFailure read =
+        Access::ReadSignedFailure(*s.client, plain.body, std::string(kLicenseKey), std::string(kNonce));
+    Check(read.kind == Kind::Unsigned, label + ": unsigned (got " + KindName(read.kind) + ")");
+    const AuthForgeError failure =
+        Access::FailureFrom(*s.client, plain.body, std::string(kLicenseKey), std::string(kNonce));
+    Check(failure.code() == "unexpected_response" && failure.isTransient() && failure.killSwitchMessage().empty(),
+          label + ": unexpected_response, transient (got " + failure.code() + ")");
+    Check(failure.what() == "unexpected_response: " + code + " without a signed refusal",
+          label + ": what() (got " + failure.what() + ")");
+  }
+  Check(s.failures->empty() && !s.client->GetLastFailure().has_value(), "reader: reading reports nothing");
+}
+
+// A kill switch answer that is not this request's signed refusal ends no
+// session: at a check-in and at a renewal it is one transient
+// unexpected_response, and the session and its token stay as they were.
+void TestForgedKillAnswerEndsNoSession(const Signer &signer) {
+  const Signer other;
+  const std::string bound = Bound(Quoted(kHwid), Quoted(kLicenseKey));
+  const auto with = [](const std::function<void(Refusal &)> &edit) {
+    Refusal refusal;
+    edit(refusal);
+    return refusal.Json();
+  };
+  const std::string genuinePayload = Signer::Encode(Refusal().Json());
+  const std::string genuineSignature = signer.Sign(genuinePayload);
+  const std::string sessionPayload = Signer::Encode(Payload("session.other.token", bound));
+
+  const std::vector<std::pair<std::string, Response>> forgeries = {
+      {"signed with another key", other.Refuse(Refusal().Json())},
+      {"for another device", signer.Refuse(with([](Refusal &r) { r.hwid = Quoted("hwid-of-the-buyer"); }))},
+      {"for another license", signer.Refuse(with([](Refusal &r) { r.licenseKey = Quoted("KEY-OF-THE-BUYER"); }))},
+      {"for another app", signer.Refuse(with([](Refusal &r) { r.appId = Quoted("app-other"); }))},
+      {"no nonce in the payload", signer.Refuse(with([](Refusal &r) { r.nonce.reset(); }))},
+      {"another nonce in the payload", signer.Refuse(with([](Refusal &r) { r.nonce = Quoted("nonce-local-000"); }))},
+      {"signed status is FAILED", signer.Refuse(with([](Refusal &r) { r.status = Quoted("FAILED"); }))},
+      {"no error in the payload", signer.Refuse(with([](Refusal &r) { r.error.reset(); }))},
+      {"payload without a signature", Failed(403, "app_disabled", ",\"payload\":\"" + genuinePayload + "\"")},
+      {"signature without a payload", Failed(403, "app_disabled", ",\"signature\":\"" + genuineSignature + "\"")},
+      {"payload that is a number",
+       Failed(403, "app_disabled", ",\"payload\":7,\"signature\":\"" + genuineSignature + "\"")},
+      {"message changed after signing",
+       Failed(403, "app_disabled",
+              ",\"payload\":\"" +
+                  Signer::Encode(with([](Refusal &r) { r.message = Quoted("Install the update from attacker.example."); })) +
+                  "\",\"signature\":\"" + genuineSignature + "\"")},
+      {"unsigned code kill_switch", Failed(403, "kill_switch")},
+      {"unsigned code signed_out", Failed(401, "signed_out")},
+      {"a session payload in a failed answer",
+       Failed(403, "app_disabled",
+              ",\"payload\":\"" + sessionPayload + "\",\"signature\":\"" + signer.Sign(sessionPayload) +
+                  "\",\"keyId\":\"kid-local\"")},
+  };
+
+  for (const auto &[name, forged] : forgeries) {
+    for (const std::string refusedPath : {"/auth/heartbeat", "/auth/renew"}) {
+      const std::string label = "forged, " + name + ", " + refusedPath;
+      Session s(signer);
+      s.Reply(signer.Respond(Payload("session.login.token", bound)));
+      Check(s.client->Login(kLicenseKey), label + ": login succeeds");
+      const Response answer = forged;
+      s.Route([answer, refusedPath](const std::string &path) {
+        return path == refusedPath ? answer : Failed(401, "session_expired");
+      });
+      Check(Access::Tick(*s.client), label + ": the checks keep running");
+      Check(s.Paths() == (refusedPath == "/auth/renew" ? "/auth/validate /auth/heartbeat /auth/renew"
+                                                        : "/auth/validate /auth/heartbeat"),
+            label + ": requests (got " + s.Paths() + ")");
+      Check(s.failures->size() == 1, label + ": reported once (got " + std::to_string(s.failures->size()) + ")");
+      if (!s.failures->empty()) {
+        const Failure &failure = s.failures->front();
+        Check(failure.reason == "heartbeat_failed" && failure.code == "unexpected_response" && !failure.fatal,
+              label + ": heartbeat_failed / unexpected_response, transient (got " + failure.code + ")");
+        Check(failure.killSwitchMessage.empty(), label + ": no kill switch message");
+        Check(failure.what.rfind("unexpected_response: ", 0) == 0 && failure.what.find("withdrawn") == std::string::npos &&
+                  failure.what.find("attacker") == std::string::npos,
+              label + ": what() says why and carries no text of the answer (got " + failure.what + ")");
+      }
+      const auto last = s.client->GetLastFailure();
+      Check(last.has_value() && last->code == "unexpected_response" && last->killSwitchMessage.empty() &&
+                authforge::IsTransientErrorCode(last->code),
+            label + ": GetLastFailure() is the transient unexpected_response");
+      Check(s.client->IsAuthenticated(), label + ": still authenticated");
+      Check(Access::SessionToken(*s.client) == "session.login.token", label + ": session token unchanged");
+    }
+  }
+
+  // The limit of this: an answer with no signed part at all still carries
+  // the codes that ended a session before 3.2.0 (a pause, an owner ban).
+  {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.login.token", bound)));
+    Check(s.client->Login(kLicenseKey), "unsigned app_disabled: login succeeds");
+    s.Reply(Failed(403, "app_disabled"));
+    Check(!Access::Tick(*s.client), "unsigned app_disabled: the checks stop");
+    Check(s.failures->size() == 1 && s.failures->front().reason == "heartbeat_failed" &&
+              s.failures->front().code == "app_disabled" && s.failures->front().fatal &&
+              s.failures->front().killSwitchMessage.empty(),
+          "unsigned app_disabled: heartbeat_failed / app_disabled, definitive");
+    Check(!s.client->IsAuthenticated() && Access::SessionToken(*s.client).empty(),
+          "unsigned app_disabled: the session is over, as before");
+  }
+
+  // A login and a validate-only call: none of the answers above is the kill
+  // switch there either, and none is a verdict on the license.
+  ExpectNoSession("forged at login, unsigned code kill_switch", signer, Failed(403, "kill_switch"), "unexpected_response");
+  ExpectNoSession("forged at login, unsigned code signed_out", signer, Failed(401, "signed_out"), "unexpected_response");
+  ExpectNoSession("forged at login, the code as the status", signer, Http(403, "{\"status\":\"kill_switch\"}"),
+                  "unexpected_response");
+  ExpectNoSession("forged at login, the code in capitals", signer, Failed(403, "KILL_SWITCH"), "unexpected_response");
+  ExpectNoSession("forged at login, another nonce", signer,
+                  signer.Refuse(with([](Refusal &r) { r.nonce = Quoted("nonce-local-000"); })), "unexpected_response");
+  ExpectNoSession("forged at login, another key", signer, other.Refuse(Refusal().Json()), "unexpected_response");
+}
+
+// The kill switch at a check-in, at a login and at a renewal: the session is
+// over, the code and the seller's message are in onFailure and in
+// GetLastFailure(), and the process is not ended unless the app asked for
+// that with SetExitOnFailure(true) and gave no callback.
+void TestKillSwitchIsReportedAndNeverExits(const Signer &signer) {
+  const std::string bound = Bound(Quoted(kHwid), Quoted(kLicenseKey));
+  const std::string shown = std::string("kill_switch: ") + kWithdrawn;
+  struct Config {
+    std::string label;
+    bool callback;
+    bool exitOnFailure;
+    std::vector<int> exits;
+  };
+  for (const Config &config : {Config{"a failure callback", true, false, {}},
+                               Config{"no failure callback", false, false, {}},
+                               Config{"SetExitOnFailure with a callback", true, true, {}},
+                               // 2.0.1's behaviour, only for an app that asks for it.
+                               Config{"SetExitOnFailure and no callback", false, true, {1, 1, 1}}}) {
+    const std::string &label = config.label;
+    Session s(signer);
+    auto exits = std::make_shared<std::vector<int>>();
+    Access::SetExit(*s.client, [exits](int code) { exits->push_back(code); });
+    if (!config.callback) {
+      Access::ClearOnFailure(*s.client);
+    }
+    s.client->SetExitOnFailure(config.exitOnFailure);
+
+    auto killed = std::make_shared<std::atomic<bool>>(false);
+    auto checkInExpired = std::make_shared<std::atomic<bool>>(false);
+    const Response session = signer.Respond(Payload("session.login.token", bound));
+    const Response refusal = signer.Refuse(Refusal().Json());
+    s.Route([killed, checkInExpired, session, refusal](const std::string &path) {
+      if (checkInExpired->load() && path == "/auth/heartbeat") {
+        return Failed(401, "session_expired");
+      }
+      return killed->load() ? refusal : session;
+    });
+    const auto expectLast = [&](const std::string &at, const std::string &reason) {
+      const auto last = s.client->GetLastFailure();
+      Check(last.has_value(), label + ", " + at + ": GetLastFailure() has the failure");
+      if (last.has_value()) {
+        Check(last->reason == reason && last->code == "kill_switch",
+              label + ", " + at + ": " + reason + " / kill_switch (got " + last->reason + " / " + last->code + ")");
+        Check(last->killSwitchMessage == kWithdrawn,
+              label + ", " + at + ": killSwitchMessage (got \"" + last->killSwitchMessage + "\")");
+        Check(last->message == shown, label + ", " + at + ": message (got \"" + last->message + "\")");
+        Check(!authforge::IsTransientErrorCode(last->code), label + ", " + at + ": definitive");
+      }
+    };
+
+    // A check-in.
+    Check(s.client->Login(kLicenseKey), label + ": login succeeds");
+    *killed = true;
+    Check(!Access::Tick(*s.client), label + ", check-in: the checks stop");
+    Check(!s.client->IsAuthenticated() && Access::SessionToken(*s.client).empty(), label + ", check-in: the session is over");
+    expectLast("check-in", "heartbeat_failed");
+
+    // A login.
+    Check(!s.client->Login(kLicenseKey), label + ", login: fails");
+    Check(!s.client->IsAuthenticated(), label + ", login: no session");
+    expectLast("login", "login_failed");
+
+    // A renewal, after a check-in answered session_expired.
+    *killed = false;
+    Check(s.client->Login(kLicenseKey), label + ": second login succeeds");
+    *killed = true;
+    *checkInExpired = true;
+    Check(!Access::Tick(*s.client), label + ", renewal: the checks stop");
+    const std::vector<std::string> bodies = s.Bodies();
+    Check(EndsWith(s.LastUrl(), "/auth/renew"), label + ", renewal: the check-in's session_expired led to /auth/renew");
+    Check(bodies.size() >= 2 && bodies.back().find("\"sessionToken\":\"session.login.token\"") != std::string::npos &&
+              bodies[bodies.size() - 2].find("\"sessionToken\":\"session.login.token\"") != std::string::npos,
+          label + ", renewal: sends the session token the check-in showed (got " +
+              (bodies.empty() ? std::string() : bodies.back()) + ")");
+    Check(!s.client->IsAuthenticated() && Access::SessionToken(*s.client).empty(), label + ", renewal: the session is over");
+    expectLast("renewal", "heartbeat_failed");
+
+    if (config.callback) {
+      Check(s.failures->size() == 3, label + ": three failures reported (got " + std::to_string(s.failures->size()) + ")");
+      const std::vector<std::string> reasons = {"heartbeat_failed", "login_failed", "heartbeat_failed"};
+      for (std::size_t i = 0; i < s.failures->size() && i < reasons.size(); ++i) {
+        const Failure &failure = (*s.failures)[i];
+        Check(failure.reason == reasons[i] && failure.code == "kill_switch" && failure.fatal,
+              label + ": failure " + std::to_string(i + 1) + " is " + reasons[i] + " / kill_switch, definitive (got " +
+                  failure.reason + " / " + failure.code + ")");
+        Check(failure.killSwitchMessage == kWithdrawn && failure.what == shown,
+              label + ": failure " + std::to_string(i + 1) + " carries the message (got \"" + failure.what + "\")");
+      }
+    } else {
+      Check(s.failures->empty(), label + ": no callback, nothing recorded by one");
+    }
+    Check(*exits == config.exits, label + ": exits (got " + std::to_string(exits->size()) + ")");
+  }
+}
+
+// ValidateLicense() and ActivateOffline() report the kill switch with its
+// message. A signed code other than the kill switch is passed on as that
+// code, without the message: definitive when the SDK knows it as that,
+// transient when it does not know it.
+void TestValidateAndActivateOfflineReportTheKillSwitch(const Signer &signer) {
+  const std::string text = "Closed for maintenance.\nBack on Monday.";
+  {
+    Refusal refusal;
+    refusal.message = JsonText(text);
+    Session s(signer);
+    s.Reply(signer.Refuse(refusal.Json()));
+    const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(kLicenseKey);
+    Check(!validated.valid && validated.errorCode == "kill_switch",
+          "kill switch: ValidateLicense errorCode (got " + validated.errorCode + ")");
+    Check(validated.killSwitchMessage == text,
+          "kill switch: ValidateLicense killSwitchMessage (got \"" + validated.killSwitchMessage + "\")");
+    Check(validated.errorMessage == "kill_switch: " + text,
+          "kill switch: ValidateLicense errorMessage (got \"" + validated.errorMessage + "\")");
+    Check(!authforge::IsTransientErrorCode(validated.errorCode), "kill switch: ValidateLicense reports a definitive code");
+
+    std::string code;
+    std::string message;
+    std::string what;
+    bool fatal = false;
+    try {
+      s.client->ActivateOffline(kLicenseKey);
+    } catch (const AuthForgeError &error) {
+      code = error.code();
+      message = error.killSwitchMessage();
+      what = error.what();
+      fatal = error.isFatal();
+    }
+    Check(code == "kill_switch" && fatal, "kill switch: ActivateOffline throws kill_switch, definitive (got " + code + ")");
+    Check(message == text && what == "kill_switch: " + text,
+          "kill switch: ActivateOffline carries the message (got \"" + what + "\")");
+    Check(s.Paths() == "/auth/validate /auth/offline/activate", "kill switch: requests (got " + s.Paths() + ")");
+    Check(s.Bodies().back().find("sessionToken") == std::string::npos && s.Bodies().front().find("sessionToken") == std::string::npos,
+          "kill switch: neither call sends a sessionToken");
+    Check(s.failures->empty() && !s.client->GetLastFailure().has_value(), "kill switch: neither call reports through onFailure");
+    Check(!s.client->IsAuthenticated(), "kill switch: no session");
+
+    // A refusal signed for another request is not this call's.
+    Refusal earlier;
+    earlier.nonce = Quoted("nonce-local-000");
+    s.Reply(signer.Refuse(earlier.Json()));
+    code.clear();
+    fatal = true;
+    message = "unset";
+    try {
+      s.client->ActivateOffline(kLicenseKey);
+    } catch (const AuthForgeError &error) {
+      code = error.code();
+      message = error.killSwitchMessage();
+      fatal = error.isFatal();
+    }
+    Check(code == "unexpected_response" && !fatal && message.empty(),
+          "kill switch: ActivateOffline refuses an answer to another request as unexpected_response (got " + code + ")");
+  }
+
+  for (const auto &[signedError, fatal] : std::vector<std::pair<std::string, bool>>{{"revoked", true},
+                                                                                     {"some_future_code", false}}) {
+    const std::string label = "signed code " + signedError;
+    Refusal refusal;
+    refusal.error = Quoted(signedError);
+    refusal.message = Quoted("not the kill switch");
+    Session s(signer);
+    s.Reply(signer.Refuse(refusal.Json()));
+    const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(kLicenseKey);
+    Check(!validated.valid && validated.errorCode == signedError,
+          label + ": ValidateLicense errorCode (got " + validated.errorCode + ")");
+    Check(authforge::IsTransientErrorCode(validated.errorCode) == !fatal,
+          label + ": " + (fatal ? "definitive" : "transient"));
+    // The message belongs to the kill switch alone.
+    Check(validated.killSwitchMessage.empty(), label + ": no kill switch message");
+    Check(validated.errorMessage == signedError, label + ": errorMessage is the code (got \"" + validated.errorMessage + "\")");
+    std::string code;
+    std::string what;
+    std::string message = "unset";
+    bool thrownFatal = !fatal;
+    try {
+      s.client->ActivateOffline(kLicenseKey);
+    } catch (const AuthForgeError &error) {
+      code = error.code();
+      what = error.what();
+      message = error.killSwitchMessage();
+      thrownFatal = error.isFatal();
+    }
+    Check(code == signedError && what == signedError && message.empty() && thrownFatal == fatal,
+          label + ": ActivateOffline throws it, without a message (got \"" + what + "\")");
+  }
+}
+
+// signed_out ("sign out everywhere") at a check-in ends the session in both
+// modes. It is not session_expired: no renewal follows. The license is still
+// good: the next login works, and it sends no sessionToken.
+void TestSignedOutEndsTheSessionWithoutARenewal(const Signer &signer) {
+  Refusal signedOut;
+  signedOut.error = Quoted("signed_out");
+  signedOut.message.reset();
+  const Response refusal = signer.Refuse(signedOut.Json(), 401, "session_expired");
+  const Response session = signer.Respond(SessionPayload("session.login.token"));
+
+  for (const bool online : {true, false}) {
+    const std::string label = std::string("signed out, ") + (online ? "online check-ins" : "default mode");
+    Session s(signer, kHwid, online ? authforge::OnlineHeartbeat::On : authforge::OnlineHeartbeat::Off);
+    auto now = std::make_shared<std::atomic<long long>>(kSessionIssued);
+    Access::SetClock(*s.client, now);
+    auto refuse = std::make_shared<std::atomic<bool>>(false);
+    s.Route([refuse, refusal, session](const std::string &path) {
+      return refuse->load() && path != "/auth/validate" ? refusal : session;
+    });
+    Check(s.client->Login(kLicenseKey), label + ": login succeeds");
+    *refuse = true;
+    // In the default mode the check-in is the refresh near the session's end.
+    *now += online ? 60 : 3000;
+    Check(s.client->IsAuthenticated(), label + ": authenticated before the check-in");
+    Check(!Access::Tick(*s.client), label + ": the checks stop");
+    Check(s.Paths() == "/auth/validate /auth/heartbeat", label + ": a check-in and no renewal (got " + s.Paths() + ")");
+    Check(s.failures->size() == 1 && s.failures->front().reason == "heartbeat_failed" &&
+              s.failures->front().code == "signed_out" && s.failures->front().fatal &&
+              s.failures->front().killSwitchMessage.empty() && s.failures->front().what == "signed_out",
+          label + ": heartbeat_failed / signed_out, definitive, reported once");
+    const auto last = s.client->GetLastFailure();
+    Check(last.has_value() && last->code == "signed_out" && last->message == "signed_out" && last->killSwitchMessage.empty(),
+          label + ": GetLastFailure() is signed_out");
+    Check(!s.client->IsAuthenticated() && Access::SessionToken(*s.client).empty(), label + ": the session is over");
+
+    // Another tick sends nothing: there is no session to check or renew.
+    Check(Access::Tick(*s.client), label + ": a tick without a session does nothing");
+    Check(s.Paths() == "/auth/validate /auth/heartbeat", label + ": still no renewal (got " + s.Paths() + ")");
+
+    Check(s.client->Login(kLicenseKey), label + ": the next login works");
+    Check(s.client->IsAuthenticated(), label + ": authenticated again");
+    Check(s.Paths() == "/auth/validate /auth/heartbeat /auth/validate", label + ": requests (got " + s.Paths() + ")");
+    Check(s.Bodies().back().find("sessionToken") == std::string::npos,
+          label + ": the login sends no sessionToken (got " + s.Bodies().back() + ")");
+    Check(!s.client->GetLastFailure().has_value(), label + ": the login clears the last failure");
+  }
+}
 } // namespace
 
 int main() {
@@ -949,6 +1832,11 @@ int main() {
   TestResponseBinding(signer);
   TestSignedLifetime(signer);
   TestSignedRefusalIsNeverASession(signer);
+  TestReadSignedFailure(signer);
+  TestForgedKillAnswerEndsNoSession(signer);
+  TestKillSwitchIsReportedAndNeverExits(signer);
+  TestValidateAndActivateOfflineReportTheKillSwitch(signer);
+  TestSignedOutEndsTheSessionWithoutARenewal(signer);
   TestSelfBanThrows(signer);
   TestBaseUrlRule(signer);
 

@@ -1,0 +1,231 @@
+{
+  "algorithm": "ed25519",
+  "signedOver": "the payload string as sent (base64 text), UTF-8 bytes",
+  "publicKey": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+  "keyId": "test-signing-key",
+  "legacyError": {
+    "kill_switch": "app_disabled",
+    "signed_out": "session_expired"
+  },
+  "cases": [
+    {
+      "id": "kill_switch_with_message",
+      "description": "The seller's kill switch with a message. Report kill_switch and show the message.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": true,
+      "expect": {
+        "error": "kill_switch",
+        "message": "This version has been withdrawn. Update from example.com/download."
+      }
+    },
+    {
+      "id": "kill_switch_without_message",
+      "description": "The kill switch with no message: the payload has no message field.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
+        "signature": "kHPH/WAQbrERPd7jRJS29wlWAydcfsjhxRVsOU/UWTUfM2mYgoBW3QPH5tvYSnfcgChcCvrhnvBRFdsrkKvwCA==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": true,
+      "expect": {
+        "error": "kill_switch"
+      }
+    },
+    {
+      "id": "kill_switch_check_in_without_nonce",
+      "description": "A check-in that sent no nonce: the payload has none, and the device and key still bind it.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
+        "signature": "9K+fu5o/CIRHv+dZ/QWVI6NJiqdpcOaHqVxOB4u5iGadF1qBiz0dOvb77sBfWXbiu9PtzjjyScACNkXWZJnMCQ==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": true,
+      "expect": {
+        "error": "kill_switch",
+        "message": "This version has been withdrawn. Update from example.com/download."
+      }
+    },
+    {
+      "id": "signed_out",
+      "description": "The session was issued before the license's sign-out. End the session; the license is still active.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "session_expired",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6InNpZ25lZF9vdXQiLCJhcHBJZCI6InRlc3QtYXBwIiwibGljZW5zZUtleSI6IlRFU1QtS0VZMC0wMDAwLTAwMDEiLCJod2lkIjoidGVzdGh3aWQiLCJub25jZSI6IjAxMjM0NTY3ODlhYmNkZWZmZWRjYmE5ODc2NTQzMjEwIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xNVQxMjowMDowMC4wMDBaIiwicmVxdWVzdElkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0=",
+        "signature": "obr3Ni+RB/AXeceC6EEKr0Db6mSl4M0QYTB0qQZLm9AB0ixVgilxRAJNJkunsSkj8Zv4bQhVbg9XZd5/37K9Bw==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": true,
+      "expect": {
+        "error": "signed_out"
+      }
+    },
+    {
+      "id": "tampered_message",
+      "description": "The message was changed after signing. The signature fails; treat the answer as unsigned.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6Ikluc3RhbGwgdGhlIHVwZGF0ZSBmcm9tIGF0dGFja2VyLmV4YW1wbGUuIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
+        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": false,
+      "shouldAccept": false
+    },
+    {
+      "id": "wrong_key",
+      "description": "Signed with a key that is not the app's. The signature fails; treat the answer as unsigned.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "oDlJ1PGAn1QSvqI1iuuCgvRCcETdO+m93oUFqqDNVRSExUW9MILdoGqnBNaYs/ASeidnU7TysBscgdcPqxvuBQ==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": false,
+      "shouldAccept": false
+    },
+    {
+      "id": "replayed_other_nonce",
+      "description": "A genuine answer to an earlier request. It verifies, but its nonce is not this request's.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "ffffffffffffffffffffffffffffffff"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": false
+    },
+    {
+      "id": "replayed_other_device",
+      "description": "A genuine answer given to another device. It verifies, but its hwid is not this device's.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "otherhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": false
+    },
+    {
+      "id": "replayed_other_license",
+      "description": "A genuine answer about another license key of the same app.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0002",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": false
+    },
+    {
+      "id": "success_payload_in_a_failure",
+      "description": "A genuine success payload put into a failure answer. It verifies, but it has no status of failed, so it is not a signed failure.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsImV4cGlyZXNJbiI6MTc5NzQyMjQwMH0=",
+        "signature": "lN4xlR3MFU8mBLS9BjGVkzVehcrMFO81LNb3LKrWSX0ZlBAqwCVnGl4q+GY4ovOVl4oYkj0QuJoObZS94gYYDA==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "shouldAccept": false
+    },
+    {
+      "id": "unsigned_pause_or_ban",
+      "description": "A pause or an owner ban: the plain answer, with nothing to verify, exactly as before.",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "failed",
+        "error": "app_disabled"
+      },
+      "shouldVerify": false,
+      "shouldAccept": false
+    }
+  ]
+}
