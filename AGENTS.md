@@ -101,6 +101,8 @@ Setters and accessors:
 | `SetAutoRenew(bool)` | `true` | Session renewal: refresh near the end of the TTL, renew a session that ran out or that a check-in answered `session_expired`. Call before `Login()`. `false`: the session ends with `session_expired` at the end of its TTL, as in 2.0.1 |
 | `SetExitOnFailure(bool)` | `false` | `true` restores 2.0.1's `std::exit(1)` when `Login` fails or a definitive background failure arrives without `onFailure`, or when `onFailure` throws (`std::quick_exit(1)` from the background thread, `std::_Exit(1)` on macOS). `LoginFromFile` never exits |
 | `SetAppVersion(const std::string&)` | none | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Call before `Login()`; without it nothing is sent. |
+| `SetOnMessage(std::function<void(const AppMessage &)>)` | none | Receives each new message you wrote to your users in the dashboard. Call before `Login()`. |
+| `SetMessageStatePath(const std::string&)` | none | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. Call before `Login()`. |
 | `GetLastFailure()` | none | `std::optional<authforge::AuthForgeFailure>` (`reason`, `code`, `message`), recorded with or without `onFailure`; cleared by a successful `Login`, `LoginFromFile` or `ActivateOffline` |
 | `GetHwidSource()` | | `"machine-id"`, `"legacy"` (no OS machine id could be read; the reason is printed to `std::cerr` at construction) or `"override"` |
 
@@ -148,6 +150,9 @@ The old string-mode constructors still work and behave exactly as before, but th
 | `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON from the last `Login()` or renewal; kept across online check-ins |
 | `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON from the last `Login()` or renewal; kept across online check-ins |
 | `GetUpdatesUntil()` | `std::optional<std::string>` | End of the license's update window (ISO 8601) from the latest signed payload (login, renewal, check-in) or the offline file; `std::nullopt` when the license has none. The SDK decides nothing from it |
+| `GetAppMessages()` | `std::vector<AppMessage>` | The current messages of the app's owner, in the dashboard's order, delivered ones included |
+| `GetMinAppVersion()`, `GetLatestAppVersion()` | `std::optional<std::string>` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `IsUpdateRequired()`, `IsUpdateAvailable()` | `UpdateCheck` | Whether `SetAppVersion` is older than the minimum and than the newest version; `UpdateCheck::Unknown` when the SDK cannot tell. Only reported |
 
 ## Error codes the server can return
 
@@ -240,6 +245,24 @@ if (const std::optional<std::string> updatesUntil = client.GetUpdatesUntil()) {
 
 `std::nullopt` means the license has no window (do not treat it as ended). `ValidateLicense()` returns the same value as `updatesUntil` on a successful result.
 
+### Remote messages and the minimum version (only when asked)
+
+The app's owner writes messages and sets a minimum version in the dashboard (the app's Settings, Messages). Both are signed and only reported; the app decides what to show or block:
+
+```cpp
+// All three before Login().
+client.SetAppVersion(kAppVersion);
+client.SetMessageStatePath(stateFile);
+client.SetOnMessage([](const authforge::AppMessage &message) {
+  PostToUiThread([message] { ShowNotice(message.title, message.body); }); // plain text
+});
+if (client.Login(licenseKey) && client.IsUpdateRequired() == authforge::UpdateCheck::Yes) {
+  ShowNotice("Update needed", "Version " + client.GetMinAppVersion().value_or("") + " or newer is supported.");
+}
+```
+
+`SetOnMessage` gets each message once per client, before the login call returns or from a background check. `SetMessageStatePath` names a file in the app's per-user data folder in which the SDK remembers delivered show-once messages; without it no file is written and they come once per start. `GetAppMessages()` lists all current ones. `IsUpdateRequired()` is `UpdateCheck::Unknown` when the SDK cannot tell (no session, or `SetAppVersion` missing or not one to four whole numbers joined by dots); do not treat that as outdated.
+
 ### Failure handling
 
 `onFailure(reason, exc)` receives `reason` = `login_failed`, `heartbeat_failed` or `offline_login_failed`, and `GetLastFailure()` keeps the last one (`reason`, `code`, `message`) with or without a callback. Nothing exits the process unless `SetExitOnFailure(true)` is called. There is no `network_error` reason: network failures arrive as `heartbeat_failed` / `login_failed` with code `network_error` or `timeout`. For online APIs `exc` is an `authforge::AuthForgeError` with `code()`, `isTransient()` and `isFatal()`; for server codes `exc->what()` equals the code, except for a `rate_limited` answer that says which limit was hit and for `app_secret_required`, whose `what()` also says what to change (both below). `authforge::IsTransientErrorCode(code)` gives the same classification.
@@ -271,6 +294,8 @@ Thread safety: background `onFailure` calls run on the heartbeat thread with no 
 
 ## Do NOT
 
+- Do not render a message's `title` or `body` as HTML or Markdown: they are plain text
+- Do not end the app because of `IsUpdateRequired()` unless the user asks for that; the usual reading is a notice with a way to update
 - Do not add the app secret to a build whose app does not require it; pass `""`; the app ID and the public key are not secrets, and the build then contains nothing secret. Ask the user whether their app requires the app secret (a new app does not; dashboard: the app's Settings, General, "App secret requirement") instead of guessing
 - Do not hardcode the app secret as a plain string literal in source when the app does require it; use environment variables or encrypted config
 - Do not treat `app_secret_required` as a network blip or retry it; it is definitive: the app requires its app secret and the client has none; pass the app secret, or the app owner stops requiring it in the dashboard

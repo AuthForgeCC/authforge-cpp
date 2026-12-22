@@ -27,6 +27,7 @@ Everything in this list ships in `authforge_sdk.h` / `authforge_sdk.cpp` today:
 - **Offline license files (`.authforge`)**: `LoginFromFile()` / `VerifyLicenseFile()` verify a cloud-minted, Ed25519-signed file with zero network access for air-gapped machines.
 - **Self-serve offline activation**: `ActivateOffline(key, path)` turns a license key into a lifetime, HWID-bound `.authforge` file with one online call, verifies it locally and writes it atomically (see [Self-serve offline activation](#self-serve-offline-activation)).
 - **Update windows**: `GetUpdatesUntil()` reports the signed end of the license's update window, for apps that charge for major upgrades or sell a year of updates (see [Update windows](#update-windows)).
+- **Remote messages and the minimum version**: `SetOnMessage` and `GetAppMessages()` hand your app the messages you write in the dashboard, and `IsUpdateRequired()` says when a copy is older than the oldest version you support (see [Remote messages](#remote-messages-and-the-minimum-version)).
 - **Self-ban** (`SelfBan(...)`) for anti-tamper response, both pre-session and post-session. It blocks the caller's IP address only when asked (`blacklistIp` is `false` by default, as on the server).
 - **Grace period duration control** (`ttlSeconds`) with server-side clamping to `[3600, 604800]`.
 - **App variables / license variables** for feature flags and tiered licensing, readable for the whole session (online check-ins keep them).
@@ -129,6 +130,8 @@ target_link_libraries(yourapp PRIVATE AuthForge::authforge_sdk)
 | `SetAutoRenew(bool)` | `true` | Session renewal. Call before `Login()`. See [Session renewal and the clocks](#session-renewal-and-the-clocks). |
 | `SetExitOnFailure(bool)` | `false` | `true` restores 2.0.1: `std::exit(1)` when `Login()` fails without `onFailure`, when a definitive background failure has no `onFailure`, and when `onFailure` throws. From the background thread the exit is `std::quick_exit(1)` (`std::_Exit(1)` on macOS, which has no `quick_exit`): static destructors do not run while `main()` is still using them, and buffered output (`std::cout` redirected to a file, for example) is not flushed. `LoginFromFile()` never exits. |
 | `SetAppVersion(const std::string&)` | none | The version of your own app, for example `2.4.1`. Sent with `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()`, and recorded in your app's auth log; AuthForge decides nothing from it. Up to 64 characters: ASCII letters, digits, spaces and `. _ + - ( )`, starting with a letter or a digit; the server ignores a value of another form. Call before `Login()`; without it nothing is sent. |
+| `SetOnMessage(std::function<void(const AppMessage &)>)` | none | Receives each new message you wrote to your users in the dashboard. Call before `Login()`. See [Remote messages](#remote-messages-and-the-minimum-version). |
+| `SetMessageStatePath(const std::string&)` | none | The file in which the SDK remembers which show-once messages were delivered. The SDK creates it; without this no file is written and such a message comes once per start. Call before `Login()`. |
 | `GetLastFailure()` | none | `std::optional<authforge::AuthForgeFailure>` with `reason` (`login_failed`, `heartbeat_failed`, `offline_login_failed`), `code` and `message` (the exception's `what()`). Recorded before `onFailure` runs, with or without a callback. A successful `Login()`, `LoginFromFile()` or `ActivateOffline()` clears it; `Logout()` does not. A default-mode refresh or renewal that fails transiently is not reported, so it is not recorded either. |
 | `GetHwidSource()` | | `"machine-id"`, `"legacy"` or `"override"`: where `GetHwid()` comes from. |
 
@@ -192,11 +195,14 @@ A desktop app with online check-ins running 6h/day at a 15-minute interval burns
 | `CreateActivationRequest(const ActivationRequestOptions& = {})` | `std::string` | Unsigned `.authforge-request` for this machine. No network, no secret. Hostname omitted unless `includeMachineName` |
 | `Logout()` | `void` | Stops background checks and clears all session/auth state |
 | `IsAuthenticated()` | `bool` | True while a session is running: an online session with lifetime left by the [clock rule](#session-renewal-and-the-clocks) (false as soon as it runs out, before any background check), or an offline file whose `expiresAt`, if any, is still ahead. A pure query: it never ends the session or calls `onFailure` |
-| `SetAutoRenew(bool)`, `SetExitOnFailure(bool)`, `SetAppVersion(const std::string&)`, `GetLastFailure()`, `GetHwidSource()` | | See [Setters and accessors](#setters-and-accessors) |
+| `SetAutoRenew(bool)`, `SetExitOnFailure(bool)`, `SetAppVersion(const std::string&)`, `SetOnMessage(...)`, `SetMessageStatePath(const std::string&)`, `GetLastFailure()`, `GetHwidSource()` | | See [Setters and accessors](#setters-and-accessors) |
 | `GetSessionDataJson()` | `std::optional<std::string>` | Full decoded payload JSON |
 | `GetAppVariablesJson()` | `std::optional<std::string>` | App variables JSON from the last `Login()` or offline file (if present); kept across online check-ins |
 | `GetLicenseVariablesJson()` | `std::optional<std::string>` | License variables JSON from the last `Login()` or offline file (if present); kept across online check-ins |
 | `GetUpdatesUntil()` | `std::optional<std::string>` | End of the license's update window (ISO 8601) from the latest signed payload or the offline file; `std::nullopt` when the license has none. Informational: see [Update windows](#update-windows) |
+| `GetAppMessages()` | `std::vector<AppMessage>` | The current messages of the app's owner, in the dashboard's order, delivered ones included. See [Remote messages](#remote-messages-and-the-minimum-version). |
+| `GetMinAppVersion()`, `GetLatestAppVersion()` | `std::optional<std::string>` | The oldest version of the app still supported and the newest one, as its owner set them |
+| `IsUpdateRequired()`, `IsUpdateAvailable()` | `UpdateCheck` | Whether `SetAppVersion` is older than the minimum and than the newest version; `UpdateCheck::Unknown` when the SDK cannot tell. Only reported |
 
 ## Grace period and online check-ins
 
@@ -349,6 +355,32 @@ if (client.Login(licenseKey)) {
 - In an offline file it is the value at the time the file was made (`GetOfflineLicense()->updatesUntil`, also `GetUpdatesUntil()`). A later renewal reaches that machine only with a new file.
 - `std::nullopt` means the license has no window, not that it has ended. The usual reading is "no limit".
 
+## Remote messages and the minimum version
+
+Write a message to everyone who runs your app, and set the oldest version you still support, in the dashboard (the app's Settings, Messages) or with the Developer API. The app gets both in the signed answer, so nobody on the way can change them. The SDK only reports them: it shows nothing, blocks nothing and never opens a link. More on [Remote messages](https://docs.authforge.cc/features/remote-messages).
+
+```cpp
+client.SetAppVersion("2.4.1");
+client.SetMessageStatePath(dataDir + "/authforge-messages.json"); // your app's per-user data folder
+client.SetOnMessage([](const authforge::AppMessage &message) {
+  // Called from a background thread too: hand it to your UI thread.
+  std::cout << message.severity << ": " << message.title << "\n"
+            << message.body << "\n"
+            << message.link.value_or("") << std::endl;
+});
+
+if (client.Login(licenseKey) && client.IsUpdateRequired() == authforge::UpdateCheck::Yes) {
+  std::cout << "Please update to " << client.GetMinAppVersion().value_or("") << " or newer." << std::endl;
+}
+```
+
+- **Show the text as plain text.** `title` and `body` are text, whatever they look like. Never render them as HTML or Markdown.
+- `SetOnMessage` receives each message once per client: during `Login()`, `LoginFromFile()` and `ActivateOffline()`, before they return, and from the background check that brings a new one. With `authforge::OnlineHeartbeat::On` that is within one check-in interval. Editing a message does not deliver it again. If the callback throws, the SDK writes one line to stderr and goes on; a show-once message is then delivered again at the next start.
+- **Show once.** A message marked **Show once** is delivered once on each computer when you use `SetMessageStatePath`. The SDK creates that file and keeps the ids of the delivered messages in it, and nothing else. It never overwrites a file it did not write. Without `SetMessageStatePath` the SDK writes no file, and such a message is delivered once per start.
+- `GetAppMessages()` lists the current messages, the delivered ones included, for example for a news page in your app. A message is left out once its end has passed.
+- `IsUpdateRequired()` compares `SetAppVersion` with `GetMinAppVersion()`, and `IsUpdateAvailable()` with `GetLatestAppVersion()`: `UpdateCheck::Yes` when your app is older, `UpdateCheck::No` when it is not, or when you set no such version. The answer is `UpdateCheck::Unknown` without a session, or when you set one but the version your app gives is missing or is not one to four whole numbers joined by dots (`2.4.1` can be compared, `2.4.1-beta` cannot).
+- `ValidateLicense()` delivers no message. An offline file holds the messages and versions from when it was made.
+
 ## Migrating from heartbeatMode
 
 Earlier versions took a `std::string heartbeatMode` (`"LOCAL"` or `"SERVER"`) as the 4th constructor parameter. That parameter is replaced by `authforge::OnlineHeartbeat`:
@@ -475,7 +507,7 @@ client.SelfBan("", "", true, true, true);
 
 ## Test Vectors
 
-The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `tests/heartbeat_test.cpp` covers the heartbeat failure contract (classification, retries, session clearing, callback thread safety) against a fake transport. `tests/self_serve_activation_test.cpp` runs `self_serve_activation_vectors.json` (the cross-SDK suite for `ActivateOffline()`) against a fake transport. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`, copied unmodified into every SDK) is the cross-SDK HWID v2 suite, run by `tests/hwid_vectors_test.cpp` (plus a live check on macOS). It also runs the legacy fingerprint's command runner and 2.0.1's shell-based one on the same output (`tests/legacy_command_helper.cpp` writes it) and checks they derive the same value. `session_scenario_vectors.json` (generated in the Node SDK, copied unmodified into every SDK) holds the cross-SDK session scenarios (login, background checks, lost responses, the clocks, renewal); `tests/session_scenarios_test.cpp` runs them against a fake server on `127.0.0.1` through the real libcurl transport, with sessions signed by the scenario key. Two tests use no vector file: `tests/signed_response_test.cpp` signs its own payloads to cover variables across check-ins, the HWID / license key check on validate and check-in responses, the session lifetime, `SelfBan()` and the `http://` rule, and `tests/request_header_test.cpp` checks, through the real libcurl transport against a server on `127.0.0.1`, the `X-AuthForge-SDK` header, the 1 MiB answer cap and that the destructor does not wait for a background request. Run them all with:
+The shared `test_vectors.json` file validates cross-language Ed25519 verification behavior. `offline_license_vectors.json` (generated from a fixed test seed in the Node SDK repo) is the cross-SDK conformance suite for `.authforge` offline license files: good files plus the `bad_signature`, wrong key, `wrong_app`, `expired`, `hwid_mismatch`, `unsupported_version` and `bad_armor` rejects. `tests/heartbeat_test.cpp` covers the heartbeat failure contract (classification, retries, session clearing, callback thread safety) against a fake transport. `tests/self_serve_activation_test.cpp` runs `self_serve_activation_vectors.json` (the cross-SDK suite for `ActivateOffline()`) against a fake transport. `hwid_vectors.json` (generated by `authforge-node/generate_hwid_vectors.mjs`, copied unmodified into every SDK) is the cross-SDK HWID v2 suite, run by `tests/hwid_vectors_test.cpp` (plus a live check on macOS). It also runs the legacy fingerprint's command runner and 2.0.1's shell-based one on the same output (`tests/legacy_command_helper.cpp` writes it) and checks they derive the same value. `session_scenario_vectors.json` (generated in the Node SDK, copied unmodified into every SDK) holds the cross-SDK session scenarios (login, background checks, lost responses, the clocks, renewal); `tests/session_scenarios_test.cpp` runs them against a fake server on `127.0.0.1` through the real libcurl transport, with sessions signed by the scenario key. Two tests use no vector file: `tests/signed_response_test.cpp` signs its own payloads to cover variables across check-ins, the HWID / license key check on validate and check-in responses, the session lifetime, `SelfBan()` and the `http://` rule, and `tests/request_header_test.cpp` checks, through the real libcurl transport against a server on `127.0.0.1`, the `X-AuthForge-SDK` header, the 1 MiB answer cap and that the destructor does not wait for a background request. `app_messages_vectors.json` (from the AuthForge server's tests, copied unmodified into every SDK) holds signed answers and an offline file with messages and versions, and how versions compare. Run them all with:
 
 ```bash
 cmake -S . -B build -DAUTHFORGE_BUILD_TESTS=ON

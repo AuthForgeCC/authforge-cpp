@@ -771,6 +771,7 @@ bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
     return false;
   }
   ApplyOfflineLicense(result.license);
+  DeliverMessages();
   return true;
 }
 
@@ -870,6 +871,10 @@ void WriteFileAtomically(const std::string &path, const std::string &contents, c
 
 } // namespace
 
+void AuthForgeClient::ReplaceFileAt(const std::string &path, const std::string &contents) {
+  WriteFileAtomically(path, contents, GenerateNonceHex32());
+}
+
 OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &licenseKey, const std::string &path) {
   if (licenseKey.empty()) {
     throw std::invalid_argument("license_key must be a non-empty string");
@@ -933,6 +938,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
   }
 
   ApplyOfflineLicense(verified.license);
+  DeliverMessages();
   return result;
 }
 

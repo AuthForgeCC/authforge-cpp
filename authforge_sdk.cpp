@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -36,11 +38,6 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <sys/types.h>
-#endif
-
-#if defined(__linux__)
-#include <filesystem>
-#include <fstream>
 #endif
 
 #if defined(__APPLE__)
@@ -448,18 +445,10 @@ std::optional<long long> ParseJsonSeconds(const std::string &text) {
   return static_cast<long long>(std::floor(value));
 }
 
-// Seconds a signed session lasts: from the signed `timestamp` (an ISO 8601
-// time or Unix seconds; `wallNow` when absent or unusable) to `end` (the
-// session expiry), lowered to the signed licenseExpiresAt when it is an ISO
-// 8601 time. Measured from the server's own two times, so a local clock that
-// is off by a constant amount does not change it.
-long long SignedSessionLifetime(const std::string &payloadJson, long long end, long long wallNow) {
+// When a signed payload was issued, in Unix seconds: its `timestamp` (an ISO
+// 8601 time or Unix seconds), or `wallNow` when absent or unusable.
+long long SignedIssueTime(const std::string &payloadJson, long long wallNow) {
   std::string value;
-  if (ReadTopLevelJsonMember(payloadJson, "licenseExpiresAt", value) == JsonMemberState::String) {
-    if (const std::optional<long long> ms = ParseIso8601Ms(value); ms.has_value()) {
-      end = (std::min)(end, *ms / 1000);
-    }
-  }
   long long issued = wallNow;
   switch (ReadTopLevelJsonMember(payloadJson, "timestamp", value)) {
   case JsonMemberState::String:
@@ -475,7 +464,131 @@ long long SignedSessionLifetime(const std::string &payloadJson, long long end, l
   default:
     break;
   }
-  return end - issued;
+  return issued;
+}
+
+// Seconds a signed session lasts: from SignedIssueTime to `end` (the session
+// expiry), lowered to the signed licenseExpiresAt when it is an ISO 8601
+// time. Measured from the server's own two times, so a local clock that is
+// off by a constant amount does not change it.
+long long SignedSessionLifetime(const std::string &payloadJson, long long end, long long wallNow) {
+  std::string value;
+  if (ReadTopLevelJsonMember(payloadJson, "licenseExpiresAt", value) == JsonMemberState::String) {
+    if (const std::optional<long long> ms = ParseIso8601Ms(value); ms.has_value()) {
+      end = (std::min)(end, *ms / 1000);
+    }
+  }
+  return end - SignedIssueTime(payloadJson, wallNow);
+}
+
+// The elements of a JSON array that is a direct member of `json`, each as its
+// JSON text; std::nullopt when the member is absent or is not an array.
+std::optional<std::vector<std::string>> TopLevelArray(const std::string &json, const std::string &key) {
+  std::string text;
+  if (ReadTopLevelJsonMember(json, key, text) != JsonMemberState::NotString || text.front() != '[') {
+    return std::nullopt;
+  }
+  std::vector<std::string> elements;
+  std::size_t pos = 1;
+  SkipJsonWhitespace(text, pos);
+  if (pos < text.size() && text[pos] == ']') {
+    return elements;
+  }
+  while (true) {
+    SkipJsonWhitespace(text, pos);
+    const std::size_t start = pos;
+    if (!SkipJsonValue(text, pos)) {
+      return std::nullopt;
+    }
+    elements.push_back(text.substr(start, pos - start));
+    SkipJsonWhitespace(text, pos);
+    if (pos >= text.size() || (text[pos] != ',' && text[pos] != ']')) {
+      return std::nullopt;
+    }
+    if (text[pos++] == ']') {
+      return elements;
+    }
+  }
+}
+
+// An app version as four numbers; std::nullopt when it is not one to four
+// whole numbers of at most nine digits joined by dots. A missing part counts
+// as 0, so "2.4" equals "2.4.0".
+std::optional<std::array<long, 4>> VersionNumbers(const std::string &version) {
+  std::array<long, 4> numbers{};
+  std::size_t part = 0;
+  std::size_t digits = 0;
+  for (const char c : version) {
+    if (c >= '0' && c <= '9') {
+      if (++digits > 9) {
+        return std::nullopt;
+      }
+      numbers[part] = numbers[part] * 10 + (c - '0');
+    } else if (c == '.' && digits > 0 && part < 3) {
+      ++part;
+      digits = 0;
+    } else {
+      return std::nullopt;
+    }
+  }
+  return digits > 0 ? std::optional<std::array<long, 4>>(numbers) : std::nullopt;
+}
+
+// How many delivered show-once messages the state file remembers.
+constexpr std::size_t kMessageStateLimit = 500;
+
+// The ids in the message state file; none when there is no file yet. Throws
+// when it cannot be read or is not a file the SDK wrote, so that another file
+// is never overwritten.
+std::vector<std::string> ReadMessageState(const std::string &path) {
+  std::ifstream in(path, std::ios::in | std::ios::binary);
+  if (!in) {
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) || ec) {
+      throw std::runtime_error("cannot read it");
+    }
+    return {};
+  }
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  const std::string content = buffer.str();
+  std::size_t pos = 0;
+  SkipJsonWhitespace(content, pos);
+  if (in.bad()) {
+    throw std::runtime_error("cannot read it");
+  }
+  if (pos == content.size()) {
+    return {};
+  }
+  const std::optional<std::vector<std::string>> shown = TopLevelArray(content, "shownMessages");
+  if (!shown.has_value()) {
+    throw std::runtime_error("not an AuthForge message state file");
+  }
+  std::vector<std::string> ids;
+  for (const std::string &element : *shown) {
+    std::string id;
+    std::size_t start = 0;
+    if (ReadJsonString(element, start, id)) {
+      ids.push_back(id);
+    }
+  }
+  return ids;
+}
+
+// One writer of a message state file at a time, for several clients in one
+// process.
+std::mutex &MessageStateMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+// Says that show-once messages cannot be remembered, once per client (`warned`
+// is the client's own flag).
+void WarnMessageState(std::atomic<bool> &warned, const std::string &path, const std::exception &error) {
+  if (!warned.exchange(true)) {
+    std::cerr << "AuthForge: cannot use the message state file " << path << " (" << error.what()
+              << "); show-once messages are shown again at the next start\n";
+  }
 }
 
 // Tells the API which SDK and version made the request.
@@ -884,12 +997,23 @@ void AuthForgeClient::SetAppVersion(const std::string &version) {
   appVersion_ = Trim(version);
 }
 
+void AuthForgeClient::SetOnMessage(std::function<void(const AppMessage &)> onMessage) {
+  std::lock_guard<std::mutex> guard(lock_);
+  onMessage_ = std::move(onMessage);
+}
+
+void AuthForgeClient::SetMessageStatePath(const std::string &path) {
+  std::lock_guard<std::mutex> guard(lock_);
+  messageStatePath_ = path;
+}
+
 std::optional<AuthForgeFailure> AuthForgeClient::GetLastFailure() const {
   std::lock_guard<std::mutex> guard(lock_);
   return lastFailure_;
 }
 
 AuthForgeClient::~AuthForgeClient() {
+  messageDelivery_->clientGone = true;
   // Loop because onFailure (running on the thread being joined) may call
   // Login() and start a replacement thread.
   while (true) {
@@ -926,7 +1050,6 @@ bool AuthForgeClient::Login(const std::string &licenseKey) {
       lastFailure_.reset();
     }
     StartHeartbeatOnce();
-    return true;
   } catch (const std::exception &exc) {
     Fail("login_failed", &exc);
     return false;
@@ -934,6 +1057,8 @@ bool AuthForgeClient::Login(const std::string &licenseKey) {
     Fail("login_failed", nullptr);
     return false;
   }
+  DeliverMessages();
+  return true;
 }
 
 ValidateLicenseResult AuthForgeClient::ValidateLicense(const std::string &licenseKey) {
@@ -1131,6 +1256,7 @@ bool AuthForgeClient::HeartbeatTick() {
   if (onlineHeartbeat_) {
     std::optional<AuthForgeError> failure = CaptureFailure([&]() { ServerHeartbeat(generation); });
     if (!failure.has_value()) {
+      DeliverMessages();
       return true;
     }
     const std::optional<long long> left = SessionSecondsLeft(generation);
@@ -1172,6 +1298,7 @@ bool AuthForgeClient::HeartbeatTick() {
   }
   const std::optional<AuthForgeError> failure = CaptureFailure([&]() { ServerHeartbeat(generation); });
   if (!failure.has_value()) {
+    DeliverMessages();
     return true;
   }
   if (failure->code() == "session_expired") {
@@ -1189,6 +1316,7 @@ bool AuthForgeClient::HeartbeatTick() {
 bool AuthForgeClient::RenewInTick(std::uint64_t generation, bool reportTransient) {
   const std::optional<AuthForgeError> failure = CaptureFailure([&]() { Renew(generation); });
   if (!failure.has_value()) {
+    DeliverMessages();
     return true;
   }
   if (failure->isFatal()) {
@@ -1920,6 +2048,172 @@ std::optional<std::string> AuthForgeClient::GetUpdatesUntil() const {
     return std::nullopt;
   }
   return UpdatesUntilFrom(sessionDataJson_);
+}
+
+std::vector<AppMessage> AuthForgeClient::GetAppMessages() const {
+  std::lock_guard<std::mutex> guard(lock_);
+  return CurrentMessagesLocked();
+}
+
+std::optional<std::string> AuthForgeClient::GetMinAppVersion() const { return SignedAppVersion("minAppVersion"); }
+
+std::optional<std::string> AuthForgeClient::GetLatestAppVersion() const { return SignedAppVersion("latestAppVersion"); }
+
+std::optional<std::string> AuthForgeClient::SignedAppVersion(const std::string &key) const {
+  std::lock_guard<std::mutex> guard(lock_);
+  const std::optional<std::string> version = TopLevelText(sessionDataJson_, key);
+  return version.has_value() && VersionNumbers(*version).has_value() ? version : std::nullopt;
+}
+
+UpdateCheck AuthForgeClient::IsUpdateRequired() const { return IsOlderThan("minAppVersion"); }
+
+UpdateCheck AuthForgeClient::IsUpdateAvailable() const { return IsOlderThan("latestAppVersion"); }
+
+UpdateCheck AuthForgeClient::IsOlderThan(const char *versionKey) const {
+  std::string own;
+  {
+    std::lock_guard<std::mutex> guard(lock_);
+    if (sessionDataJson_.empty()) {
+      return UpdateCheck::Unknown;
+    }
+    own = appVersion_;
+  }
+  const std::optional<std::string> version = SignedAppVersion(versionKey);
+  if (!version.has_value()) {
+    return UpdateCheck::No;
+  }
+  const auto ownNumbers = VersionNumbers(own);
+  if (!ownNumbers.has_value()) {
+    return UpdateCheck::Unknown;
+  }
+  return *ownNumbers < *VersionNumbers(*version) ? UpdateCheck::Yes : UpdateCheck::No;
+}
+
+// An entry without an id or a title is left out, and so is a link that is not
+// https://.
+std::vector<AppMessage> AuthForgeClient::CurrentMessagesLocked() const {
+  std::vector<AppMessage> current;
+  const std::optional<std::vector<std::string>> entries = TopLevelArray(sessionDataJson_, "appMessages");
+  if (!entries.has_value()) {
+    return current;
+  }
+  // The time to judge a message's end by. For an online session it is the
+  // signed time of the latest answer plus the time since it arrived, so a
+  // local clock that is wrong does not matter. An offline file has only the
+  // local clock, as its own expiry has.
+  long long now = wallClock_();
+  if (sessionKind_ == SessionKind::Online && sessionClock_.has_value()) {
+    now = SignedIssueTime(sessionDataJson_, sessionClock_->wallAtReceipt) + sessionClock_->lifetime -
+          SecondsLeftLocked();
+  }
+  for (const std::string &entry : *entries) {
+    const std::optional<std::string> id = TopLevelText(entry, "id");
+    const std::optional<std::string> title = TopLevelText(entry, "title");
+    if (!id.has_value() || !title.has_value()) {
+      continue;
+    }
+    AppMessage message;
+    message.id = *id;
+    message.title = *title;
+    message.body = TopLevelText(entry, "body").value_or("");
+    message.severity = TopLevelText(entry, "severity").value_or("info");
+    message.link = TopLevelText(entry, "link");
+    if (message.link.has_value() && message.link->rfind("https://", 0) != 0) {
+      message.link.reset();
+    }
+    std::string showOnce;
+    message.showOnce =
+        ReadTopLevelJsonMember(entry, "showOnce", showOnce) == JsonMemberState::NotString && showOnce == "true";
+    message.endsAt = TopLevelText(entry, "endsAt");
+    if (message.endsAt.has_value()) {
+      const std::optional<long long> endsAtMs = ParseIso8601Ms(*message.endsAt);
+      if (endsAtMs.has_value() && now * 1000 >= *endsAtMs) {
+        continue;
+      }
+    }
+    current.push_back(std::move(message));
+  }
+  return current;
+}
+
+// Runs after a login, a renewal, a check-in or an offline file was accepted,
+// with no lock held. A message is delivered once per client, by its id, so an
+// edited one is not delivered again. A show-once message is also skipped when
+// the state file has its id, and its id is written there once the callback has
+// returned: one whose callback threw comes again at the next start.
+void AuthForgeClient::DeliverMessages() noexcept {
+  try {
+    std::function<void(const AppMessage &)> onMessage;
+    std::string statePath;
+    std::shared_ptr<MessageDelivery> delivery;
+    std::vector<AppMessage> pending;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      if (!onMessage_) {
+        return;
+      }
+      onMessage = onMessage_;
+      statePath = messageStatePath_;
+      delivery = messageDelivery_;
+      for (AppMessage &message : CurrentMessagesLocked()) {
+        if (delivery->delivered.insert(message.id).second) {
+          pending.push_back(std::move(message));
+        }
+      }
+    }
+    // Requests the callback makes (a Login() after Logout()) are not the
+    // background check's.
+    const AbortScope appCode(nullptr);
+    // From the first call on, the callback may have destroyed this client:
+    // only locals are used.
+    for (const AppMessage &message : pending) {
+      if (delivery->clientGone) {
+        return;
+      }
+      bool remember = message.showOnce && !statePath.empty();
+      if (remember) {
+        try {
+          const std::vector<std::string> shown = ReadMessageState(statePath);
+          if (std::find(shown.begin(), shown.end(), message.id) != shown.end()) {
+            continue;
+          }
+        } catch (const std::exception &error) {
+          WarnMessageState(delivery->stateWarned, statePath, error);
+          remember = false;
+        }
+      }
+      try {
+        onMessage(message);
+      } catch (const std::exception &error) {
+        std::cerr << "AuthForge: onMessage threw " << error.what() << "\n";
+        continue;
+      } catch (...) {
+        std::cerr << "AuthForge: onMessage threw an exception\n";
+        continue;
+      }
+      if (!remember) {
+        continue;
+      }
+      try {
+        // Read again: another client or another copy of the app may have
+        // written to it.
+        std::lock_guard<std::mutex> guard(MessageStateMutex());
+        std::vector<std::string> shown = ReadMessageState(statePath);
+        shown.erase(std::remove(shown.begin(), shown.end(), message.id), shown.end());
+        shown.push_back(message.id);
+        const std::size_t first = shown.size() > kMessageStateLimit ? shown.size() - kMessageStateLimit : 0;
+        std::string text = "{\"shownMessages\":[";
+        for (std::size_t i = first; i < shown.size(); ++i) {
+          text += (i == first ? "\"" : ",\"") + EscapeJsonString(shown[i]) + "\"";
+        }
+        ReplaceFileAt(statePath, text + "]}\n");
+      } catch (const std::exception &error) {
+        WarnMessageState(delivery->stateWarned, statePath, error);
+      }
+    }
+  } catch (...) {
+    // Out of memory: the session is not affected.
+  }
 }
 
 namespace {

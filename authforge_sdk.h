@@ -243,6 +243,35 @@ struct OfflineActivationResult {
   bool replay = false;
 };
 
+/// A message the app's owner wrote in the AuthForge dashboard, as the server
+/// signed it. `title` and `body` are plain text, whatever they look like: show
+/// them as text and never render them as HTML or Markdown.
+struct AppMessage {
+  std::string id;
+  std::string title;
+  /// May be empty, and may contain line breaks ("\n").
+  std::string body;
+  /// "info", "warning" or "critical".
+  std::string severity;
+  /// An https:// address, or std::nullopt.
+  std::optional<std::string> link;
+  /// The owner wants it shown once on each machine; see SetMessageStatePath.
+  bool showOnce = false;
+  /// When it stops being current (ISO 8601), or std::nullopt.
+  std::optional<std::string> endsAt;
+};
+
+/// What AuthForgeClient::IsUpdateRequired and IsUpdateAvailable found.
+enum class UpdateCheck {
+  /// There is no session, or the owner set a version to compare with but the
+  /// app's own version was not given or cannot be compared with it.
+  Unknown,
+  /// The app is at or above that version, or none is set.
+  No,
+  /// The app is older than that version.
+  Yes,
+};
+
 /// Optional fields for AuthForgeClient::CreateActivationRequest.
 /// machineName is omitted unless includeMachineName is true.
 struct ActivationRequestOptions {
@@ -410,6 +439,28 @@ public:
   /// Login(); "" clears it.
   void SetAppVersion(const std::string &version);
 
+  /// Called with each new message of the app's owner: on Login(),
+  /// LoginFromFile() and ActivateOffline() before they return, and on the
+  /// background thread after a check that brought one. Each message once per
+  /// client, by its id. A `showOnce` message is delivered once across restarts
+  /// when SetMessageStatePath was called, and once per start without it. Call
+  /// before Login(); the callback should return soon. An exception it throws
+  /// is written to stderr as one line; nothing else happens, except that a
+  /// `showOnce` message is then delivered again at the next start. Like
+  /// onFailure it runs with no lock held: it may call any method of the client
+  /// and, on the background thread, destroy it. The texts are plain text:
+  /// never render them as HTML or Markdown.
+  void SetOnMessage(std::function<void(const AppMessage &)> onMessage);
+
+  /// A file in which the SDK remembers which `showOnce` messages the callback
+  /// has received. Choose a place your app may write to and keeps between
+  /// starts, for example in its per-user data folder. The SDK creates the file
+  /// and its folder when the first such message is delivered; it holds the ids
+  /// of the messages and nothing else. A file the SDK did not write is never
+  /// overwritten. Without this call, or with "", the SDK writes no file. Call
+  /// before Login().
+  void SetMessageStatePath(const std::string &path);
+
   /// The last failure reported with a reason (login_failed, heartbeat_failed,
   /// offline_login_failed), recorded before onFailure runs, with or without a
   /// callback. Lets an app without onFailure learn why Login() returned
@@ -467,6 +518,27 @@ public:
   /// file was made. The SDK decides nothing from it: a license whose window
   /// has ended logs in like any other. Compare it with the date of your build.
   std::optional<std::string> GetUpdatesUntil() const;
+
+  /// The current messages of the app's owner, in the dashboard's order; empty
+  /// when there are none or the client holds no session. They come from the
+  /// latest signed payload: a login, a renewal, a check-in, or the offline
+  /// file, which holds the ones that were current when it was made. A message
+  /// is left out once its `endsAt` has passed. All current ones are listed,
+  /// also those the SetOnMessage callback has already received.
+  std::vector<AppMessage> GetAppMessages() const;
+  /// The oldest version of the app its owner still supports ("2.1.0"), or
+  /// std::nullopt when none is set or the client holds no session.
+  std::optional<std::string> GetMinAppVersion() const;
+  /// The newest version of the app, as its owner set it, or std::nullopt.
+  std::optional<std::string> GetLatestAppVersion() const;
+  /// Whether this copy of the app (SetAppVersion) is older than
+  /// GetMinAppVersion(). To be compared, both are one to four whole numbers
+  /// joined by dots: "2.4.1" can be compared, "2.4.1-beta" cannot. The SDK
+  /// only reports it: the session goes on, and what to show or block is up to
+  /// the app.
+  UpdateCheck IsUpdateRequired() const;
+  /// The same for GetLatestAppVersion(): whether a newer version exists.
+  UpdateCheck IsUpdateAvailable() const;
 
   /// The HWID this client sends to AuthForge (or hwidOverride). Customers on
   /// air-gapped machines report this value to the operator so an offline
@@ -621,6 +693,19 @@ private:
   std::string BuildLicenseKeyBody(const std::string &licenseKey, const std::string &nonce) const;
   std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce) const;
   std::string WithAppVersion(std::string body) const;
+  /// The messages of the latest signed payload that have not ended. Caller
+  /// holds lock_.
+  std::vector<AppMessage> CurrentMessagesLocked() const;
+  /// A version member of the latest signed payload, when it is a version.
+  std::optional<std::string> SignedAppVersion(const std::string &key) const;
+  UpdateCheck IsOlderThan(const char *versionKey) const;
+  /// Hands each message this client has not delivered yet to the
+  /// SetOnMessage callback. No member is touched after the callback ran, so
+  /// it may destroy the client.
+  void DeliverMessages() noexcept;
+  /// Replaces the file at `path` with `contents`: a temp file next to it and
+  /// one rename. Throws AuthForgeError "file_write_failed".
+  static void ReplaceFileAt(const std::string &path, const std::string &contents);
   void ValidateAndStore(const std::string &licenseKey);
   void ApplySignedResponse(
       const std::string &responseJson,
@@ -733,6 +818,16 @@ private:
   std::atomic<bool> exitOnFailure_{false};
   // The app's own version, "" when the app did not give one. Guarded by lock_.
   std::string appVersion_;
+  // SetOnMessage and SetMessageStatePath ("" when not set). Guarded by lock_.
+  std::function<void(const AppMessage &)> onMessage_;
+  std::string messageStatePath_;
+  // Shared with a delivery that is running, which may outlive the client.
+  struct MessageDelivery {
+    std::unordered_set<std::string> delivered; // ids; guarded by lock_
+    std::atomic<bool> stateWarned{false};
+    std::atomic<bool> clientGone{false};
+  };
+  std::shared_ptr<MessageDelivery> messageDelivery_ = std::make_shared<MessageDelivery>();
 
   std::function<HttpResponse(const std::string &url, const std::string &body, long timeoutSeconds)> transport_;
   std::function<void(std::chrono::seconds)> sleep_;

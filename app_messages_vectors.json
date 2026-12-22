@@ -1,0 +1,410 @@
+{
+  "algorithm": "ed25519",
+  "signedOver": "the payload string as sent (base64 text), UTF-8 bytes",
+  "publicKey": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+  "keyId": "test-signing-key",
+  "serverNow": "2026-12-17T12:00:00.000Z",
+  "severities": [
+    "info",
+    "warning",
+    "critical"
+  ],
+  "versions": {
+    "format": "one to four whole numbers of at most nine digits, joined by dots",
+    "valid": [
+      "0",
+      "2",
+      "2.4",
+      "2.4.1",
+      "10.0.19045.3803",
+      "123456789.0",
+      "02.01"
+    ],
+    "invalid": [
+      "",
+      "v2",
+      "2.",
+      ".2",
+      "2..1",
+      "1.2.3.4.5",
+      "2.0.0-beta.1",
+      "2.0.0+build",
+      "1,2",
+      " 2.0",
+      "1234567890",
+      "2.x"
+    ],
+    "compare": [
+      [
+        "2.4",
+        "2.4.0",
+        0
+      ],
+      [
+        "2.4.0",
+        "2.4.0.0",
+        0
+      ],
+      [
+        "2.10",
+        "2.9",
+        1
+      ],
+      [
+        "2.9",
+        "2.10",
+        -1
+      ],
+      [
+        "1.999.999",
+        "2",
+        -1
+      ],
+      [
+        "2.0.0.1",
+        "2",
+        1
+      ],
+      [
+        "02.01",
+        "2.1",
+        0
+      ],
+      [
+        "10",
+        "9.9.9.9",
+        1
+      ],
+      [
+        "0",
+        "0.0.0.0",
+        0
+      ],
+      [
+        "2.1.0",
+        "2.0.9",
+        1
+      ]
+    ],
+    "updateRequiredAtMin_2_1_0": [
+      [
+        "2.0.9",
+        true
+      ],
+      [
+        "2.1",
+        false
+      ],
+      [
+        "2.1.0",
+        false
+      ],
+      [
+        "2.10",
+        false
+      ],
+      [
+        "1.99",
+        true
+      ],
+      [
+        "3",
+        false
+      ],
+      [
+        "2.1.0-beta",
+        null
+      ],
+      [
+        "build 7",
+        null
+      ]
+    ]
+  },
+  "cases": [
+    {
+      "id": "validate_with_messages_and_versions",
+      "description": "Two current messages and both versions. The app also has a message that starts tomorrow and one that ended yesterday; the server left both out.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjEsImFwcE1lc3NhZ2VzIjpbeyJpZCI6Im1zZ18wMTIzNDU2Nzg5YWJjZGVmMDEiLCJ0aXRsZSI6Ik1haW50ZW5hbmNlIG9uIFNhdHVyZGF5IiwiYm9keSI6IlNpZ24taW4gbWF5IGJlIHNsb3cgYmV0d2VlbiAxMDowMCBhbmQgMTE6MDAgVVRDLlxuTm90aGluZyBpcyBsb3N0LiIsInNldmVyaXR5Ijoid2FybmluZyIsImxpbmsiOiJodHRwczovL3N0YXR1cy5leGFtcGxlLmNvbS9tYWludGVuYW5jZSIsInNob3dPbmNlIjp0cnVlLCJlbmRzQXQiOiIyMDI2LTEyLTIwVDExOjAwOjAwLjAwMFoifSx7ImlkIjoibXNnXzAxMjM0NTY3ODlhYmNkZWYwMiIsInRpdGxlIjoiVmVyc2lvbiAyLjAgaXMgYmVpbmcgd2l0aGRyYXduIiwiYm9keSI6IiIsInNldmVyaXR5IjoiY3JpdGljYWwifV0sIm1pbkFwcFZlcnNpb24iOiIyLjEuMCIsImxhdGVzdEFwcFZlcnNpb24iOiIyLjQuMCJ9",
+        "signature": "mInex6EGwYTdOTzqtG00ACtP5XQoIRI679+aC9QkLnqpZcqrre7vfChB56X3pU6nvyr5/c6GpsQQfNPn/4CzCQ==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [
+          {
+            "id": "msg_0123456789abcdef01",
+            "title": "Maintenance on Saturday",
+            "body": "Sign-in may be slow between 10:00 and 11:00 UTC.\nNothing is lost.",
+            "severity": "warning",
+            "link": "https://status.example.com/maintenance",
+            "showOnce": true,
+            "endsAt": "2026-12-20T11:00:00.000Z"
+          },
+          {
+            "id": "msg_0123456789abcdef02",
+            "title": "Version 2.0 is being withdrawn",
+            "body": "",
+            "severity": "critical"
+          }
+        ],
+        "minAppVersion": "2.1.0",
+        "latestAppVersion": "2.4.0"
+      }
+    },
+    {
+      "id": "validate_without_messages",
+      "description": "An app with no message and no version: the payload has none of the three fields, as before they existed.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjF9",
+        "signature": "85LCQr064yVgGIT9ekURHUhCpBwSiEPTVvHjwFdUfda5H+Kad/zVaofxyCQicHk1kYLwpA83TGq3jdFuEVZyDQ==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [],
+        "minAppVersion": null,
+        "latestAppVersion": null
+      }
+    },
+    {
+      "id": "markup_is_text",
+      "description": "A title and a body that look like HTML and Markdown. They are text: hand them over character for character and never render them as markup.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjEsImFwcE1lc3NhZ2VzIjpbeyJpZCI6Im1zZ18wMTIzNDU2Nzg5YWJjZGVmMDMiLCJ0aXRsZSI6IjxiPlNhbGU8L2I+ICYgKm1vcmUqIiwiYm9keSI6IjxzY3JpcHQ+YWxlcnQoXCJ4XCIpPC9zY3JpcHQ+XG5bY2xpY2tdKGphdmFzY3JpcHQ6YWxlcnQoMSkpICZhbXA7IGNhZsOpIPCdhJ4iLCJzZXZlcml0eSI6ImluZm8ifV19",
+        "signature": "7qJsoQZMJ74T1kzHelEVpjz/bZRP3Eq8X+LiaN09yj5TKvTdiZcs4BPtYEoSbGe4jTCgqr3aHmouwhB1V2AhDw==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [
+          {
+            "id": "msg_0123456789abcdef03",
+            "title": "<b>Sale</b> & *more*",
+            "body": "<script>alert(\"x\")</script>\n[click](javascript:alert(1)) &amp; café 𝄞",
+            "severity": "info"
+          }
+        ],
+        "minAppVersion": null,
+        "latestAppVersion": null
+      }
+    },
+    {
+      "id": "versions_without_messages",
+      "description": "Only a minimum version; the app's one message has ended, so there is no appMessages field.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjEsIm1pbkFwcFZlcnNpb24iOiIzIn0=",
+        "signature": "BV65IRott53o8KVoaz2y6YiW6RhUO0y8Phe+r+C0D09vzA4YX6e0WViQ61rCBCWVMECvvHXlTvR96dcmNHWSDg==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [],
+        "minAppVersion": "3",
+        "latestAppVersion": null
+      }
+    },
+    {
+      "id": "check_in_with_messages",
+      "description": "A check-in carries the same fields as a validation.",
+      "surface": "check-in",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwiaHdpZCI6InRlc3Rod2lkIiwibGljZW5zZUtleSI6IlRFU1QtS0VZMC0wMDAwLTAwMDEiLCJsaWNlbnNlRXhwaXJlc0F0IjpudWxsLCJtYXhId2lkU2xvdHMiOjEsImh3aWRDb3VudCI6MSwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsImFwcE1lc3NhZ2VzIjpbeyJpZCI6Im1zZ18wMTIzNDU2Nzg5YWJjZGVmMDEiLCJ0aXRsZSI6Ik1haW50ZW5hbmNlIG9uIFNhdHVyZGF5IiwiYm9keSI6IlNpZ24taW4gbWF5IGJlIHNsb3cgYmV0d2VlbiAxMDowMCBhbmQgMTE6MDAgVVRDLlxuTm90aGluZyBpcyBsb3N0LiIsInNldmVyaXR5Ijoid2FybmluZyIsImxpbmsiOiJodHRwczovL3N0YXR1cy5leGFtcGxlLmNvbS9tYWludGVuYW5jZSIsInNob3dPbmNlIjp0cnVlLCJlbmRzQXQiOiIyMDI2LTEyLTIwVDExOjAwOjAwLjAwMFoifSx7ImlkIjoibXNnXzAxMjM0NTY3ODlhYmNkZWYwMiIsInRpdGxlIjoiVmVyc2lvbiAyLjAgaXMgYmVpbmcgd2l0aGRyYXduIiwiYm9keSI6IiIsInNldmVyaXR5IjoiY3JpdGljYWwifV0sIm1pbkFwcFZlcnNpb24iOiIyLjEuMCIsImxhdGVzdEFwcFZlcnNpb24iOiIyLjQuMCJ9",
+        "signature": "NZtX8aJKu1ZQA37LoT/NSnsVxH1PCVKorbirvEAaJP7W16ji6VysHwzNWuqKnt2ZGt90n4x6+n/JbxGaWPPRBA==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [
+          {
+            "id": "msg_0123456789abcdef01",
+            "title": "Maintenance on Saturday",
+            "body": "Sign-in may be slow between 10:00 and 11:00 UTC.\nNothing is lost.",
+            "severity": "warning",
+            "link": "https://status.example.com/maintenance",
+            "showOnce": true,
+            "endsAt": "2026-12-20T11:00:00.000Z"
+          },
+          {
+            "id": "msg_0123456789abcdef02",
+            "title": "Version 2.0 is being withdrawn",
+            "body": "",
+            "severity": "critical"
+          }
+        ],
+        "minAppVersion": "2.1.0",
+        "latestAppVersion": "2.4.0"
+      }
+    },
+    {
+      "id": "check_in_after_messages_were_removed",
+      "description": "A check-in with none of the fields: the seller deleted the messages and cleared the versions. Drop the ones held from the login.",
+      "surface": "check-in",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwiaHdpZCI6InRlc3Rod2lkIiwibGljZW5zZUtleSI6IlRFU1QtS0VZMC0wMDAwLTAwMDEiLCJsaWNlbnNlRXhwaXJlc0F0IjpudWxsLCJtYXhId2lkU2xvdHMiOjEsImh3aWRDb3VudCI6MSwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCJ9",
+        "signature": "E0y0uIC1LLvKdm2NhSe8kxY0CMy1hafokGRTArXPPNT+n7pnoq51pIzEyN0T5QW9oe8vICl985OV6JLuEDgTCA==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [],
+        "minAppVersion": null,
+        "latestAppVersion": null
+      }
+    },
+    {
+      "id": "message_past_its_end_on_the_client",
+      "description": "The same answer as the first case, read three days later by an app that kept running. The maintenance message has reached its endsAt and is no longer shown; the other has no end.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjEsImFwcE1lc3NhZ2VzIjpbeyJpZCI6Im1zZ18wMTIzNDU2Nzg5YWJjZGVmMDEiLCJ0aXRsZSI6Ik1haW50ZW5hbmNlIG9uIFNhdHVyZGF5IiwiYm9keSI6IlNpZ24taW4gbWF5IGJlIHNsb3cgYmV0d2VlbiAxMDowMCBhbmQgMTE6MDAgVVRDLlxuTm90aGluZyBpcyBsb3N0LiIsInNldmVyaXR5Ijoid2FybmluZyIsImxpbmsiOiJodHRwczovL3N0YXR1cy5leGFtcGxlLmNvbS9tYWludGVuYW5jZSIsInNob3dPbmNlIjp0cnVlLCJlbmRzQXQiOiIyMDI2LTEyLTIwVDExOjAwOjAwLjAwMFoifSx7ImlkIjoibXNnXzAxMjM0NTY3ODlhYmNkZWYwMiIsInRpdGxlIjoiVmVyc2lvbiAyLjAgaXMgYmVpbmcgd2l0aGRyYXduIiwiYm9keSI6IiIsInNldmVyaXR5IjoiY3JpdGljYWwifV0sIm1pbkFwcFZlcnNpb24iOiIyLjEuMCIsImxhdGVzdEFwcFZlcnNpb24iOiIyLjQuMCJ9",
+        "signature": "mInex6EGwYTdOTzqtG00ACtP5XQoIRI679+aC9QkLnqpZcqrre7vfChB56X3pU6nvyr5/c6GpsQQfNPn/4CzCQ==",
+        "keyId": "test-signing-key"
+      },
+      "clientNow": "2026-12-20T11:00:00.000Z",
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [
+          {
+            "id": "msg_0123456789abcdef01",
+            "title": "Maintenance on Saturday",
+            "body": "Sign-in may be slow between 10:00 and 11:00 UTC.\nNothing is lost.",
+            "severity": "warning",
+            "link": "https://status.example.com/maintenance",
+            "showOnce": true,
+            "endsAt": "2026-12-20T11:00:00.000Z"
+          },
+          {
+            "id": "msg_0123456789abcdef02",
+            "title": "Version 2.0 is being withdrawn",
+            "body": "",
+            "severity": "critical"
+          }
+        ],
+        "minAppVersion": "2.1.0",
+        "latestAppVersion": "2.4.0",
+        "currentIds": [
+          "msg_0123456789abcdef02"
+        ]
+      }
+    },
+    {
+      "id": "tampered_link",
+      "description": "A message's link was changed after signing. The signature fails; report no message from this answer.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjEsImFwcE1lc3NhZ2VzIjpbeyJpZCI6Im1zZ18wMTIzNDU2Nzg5YWJjZGVmMDEiLCJ0aXRsZSI6Ik1haW50ZW5hbmNlIG9uIFNhdHVyZGF5IiwiYm9keSI6IlNpZ24taW4gbWF5IGJlIHNsb3cgYmV0d2VlbiAxMDowMCBhbmQgMTE6MDAgVVRDLlxuTm90aGluZyBpcyBsb3N0LiIsInNldmVyaXR5Ijoid2FybmluZyIsImxpbmsiOiJodHRwczovL2F0dGFja2VyLmV4YW1wbGUvdXBkYXRlIiwic2hvd09uY2UiOnRydWUsImVuZHNBdCI6IjIwMjYtMTItMjBUMTE6MDA6MDAuMDAwWiJ9XSwibWluQXBwVmVyc2lvbiI6IjIuMS4wIiwibGF0ZXN0QXBwVmVyc2lvbiI6IjIuNC4wIn0=",
+        "signature": "mInex6EGwYTdOTzqtG00ACtP5XQoIRI679+aC9QkLnqpZcqrre7vfChB56X3pU6nvyr5/c6GpsQQfNPn/4CzCQ==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": false
+    },
+    {
+      "id": "wrong_key",
+      "description": "Signed with a key that is not the app's. The signature fails; report no message from this answer.",
+      "surface": "validate",
+      "request": {
+        "appId": "test-app",
+        "licenseKey": "TEST-KEY0-0000-0001",
+        "hwid": "testhwid",
+        "nonce": "0123456789abcdeffedcba9876543210"
+      },
+      "response": {
+        "status": "success",
+        "payload": "eyJzZXNzaW9uVG9rZW4iOiJzZXNzaW9uLnRva2VuIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xN1QxMjowMDowMC4wMDBaIiwiZXhwaXJlc0luIjoxNzk3NTk1MjAwLCJzZXNzaW9uRXhwaXJlc0F0IjoiMjAyNi0xMi0xOFQxMjowMDowMC4wMDBaIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwibWF4SHdpZFNsb3RzIjoxLCJod2lkQ291bnQiOjEsImFwcE1lc3NhZ2VzIjpbeyJpZCI6Im1zZ18wMTIzNDU2Nzg5YWJjZGVmMDEiLCJ0aXRsZSI6Ik1haW50ZW5hbmNlIG9uIFNhdHVyZGF5IiwiYm9keSI6IlNpZ24taW4gbWF5IGJlIHNsb3cgYmV0d2VlbiAxMDowMCBhbmQgMTE6MDAgVVRDLlxuTm90aGluZyBpcyBsb3N0LiIsInNldmVyaXR5Ijoid2FybmluZyIsImxpbmsiOiJodHRwczovL3N0YXR1cy5leGFtcGxlLmNvbS9tYWludGVuYW5jZSIsInNob3dPbmNlIjp0cnVlLCJlbmRzQXQiOiIyMDI2LTEyLTIwVDExOjAwOjAwLjAwMFoifSx7ImlkIjoibXNnXzAxMjM0NTY3ODlhYmNkZWYwMiIsInRpdGxlIjoiVmVyc2lvbiAyLjAgaXMgYmVpbmcgd2l0aGRyYXduIiwiYm9keSI6IiIsInNldmVyaXR5IjoiY3JpdGljYWwifV0sIm1pbkFwcFZlcnNpb24iOiIyLjEuMCIsImxhdGVzdEFwcFZlcnNpb24iOiIyLjQuMCJ9",
+        "signature": "YMi2EIHApwTtspSEVwTp8/x0LIw4+nffaRWWK1lvid1qK/tJ4FxvQZ0cI8WUscipzDzLAuKB/1FPBXi4sCekAQ==",
+        "keyId": "test-signing-key"
+      },
+      "shouldVerify": false
+    },
+    {
+      "id": "offline_file_with_messages",
+      "description": "An offline license file minted at the same moment: the messages current then and both versions, in the same shape. They stay in the file; the app applies each endsAt itself.",
+      "surface": "offline-file",
+      "file": "-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: test-app\nLicense: TEST-KEY0-0000-0001\nKey-Id: test-signing-key\nExpires-At: never\n\neyJ2IjoxLCJ0eXAiOiJhdXRoZm9yZ2UtbGljZW5zZSIsImFwcElkIjoidGVzdC1h\ncHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImp0aSI6IjAw\nMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiIsImtpZCI6InRlc3Qt\nc2lnbmluZy1rZXkiLCJpc3N1ZWRBdCI6IjIwMjYtMTItMTdUMTI6MDA6MDAuMDAw\nWiIsImV4cGlyZXNBdCI6bnVsbCwiaHdpZCI6eyJtb2RlIjoiYm91bmQiLCJod2lk\ncyI6WyJ0ZXN0aHdpZCJdfSwibGljZW5zZUV4cGlyZXNBdCI6bnVsbCwiYXBwTWVz\nc2FnZXMiOlt7ImlkIjoibXNnXzAxMjM0NTY3ODlhYmNkZWYwMSIsInRpdGxlIjoi\nTWFpbnRlbmFuY2Ugb24gU2F0dXJkYXkiLCJib2R5IjoiU2lnbi1pbiBtYXkgYmUg\nc2xvdyBiZXR3ZWVuIDEwOjAwIGFuZCAxMTowMCBVVEMuXG5Ob3RoaW5nIGlzIGxv\nc3QuIiwic2V2ZXJpdHkiOiJ3YXJuaW5nIiwibGluayI6Imh0dHBzOi8vc3RhdHVz\nLmV4YW1wbGUuY29tL21haW50ZW5hbmNlIiwic2hvd09uY2UiOnRydWUsImVuZHNB\ndCI6IjIwMjYtMTItMjBUMTE6MDA6MDAuMDAwWiJ9LHsiaWQiOiJtc2dfMDEyMzQ1\nNjc4OWFiY2RlZjAyIiwidGl0bGUiOiJWZXJzaW9uIDIuMCBpcyBiZWluZyB3aXRo\nZHJhd24iLCJib2R5IjoiIiwic2V2ZXJpdHkiOiJjcml0aWNhbCJ9XSwibWluQXBw\nVmVyc2lvbiI6IjIuMS4wIiwibGF0ZXN0QXBwVmVyc2lvbiI6IjIuNC4wIn0=\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\ngzYyNlSD/g1s2nkOvIkxd1zj4yDYSZS3Aee2ELs1mhgDRvZidvCQYy9yJnw3Bir9\nXMObO18Dcz4LG24AMg0FDA==\n-----END AUTHFORGE SIGNATURE-----\n",
+      "shouldVerify": true,
+      "expect": {
+        "appMessages": [
+          {
+            "id": "msg_0123456789abcdef01",
+            "title": "Maintenance on Saturday",
+            "body": "Sign-in may be slow between 10:00 and 11:00 UTC.\nNothing is lost.",
+            "severity": "warning",
+            "link": "https://status.example.com/maintenance",
+            "showOnce": true,
+            "endsAt": "2026-12-20T11:00:00.000Z"
+          },
+          {
+            "id": "msg_0123456789abcdef02",
+            "title": "Version 2.0 is being withdrawn",
+            "body": "",
+            "severity": "critical"
+          }
+        ],
+        "minAppVersion": "2.1.0",
+        "latestAppVersion": "2.4.0"
+      }
+    }
+  ]
+}

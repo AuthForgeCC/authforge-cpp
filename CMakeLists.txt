@@ -154,6 +154,15 @@ if(AUTHFORGE_BUILD_TESTS)
     COMMAND session_scenarios_test "${CMAKE_CURRENT_SOURCE_DIR}/session_scenario_vectors.json"
   )
 
+  # The owner's messages and the minimum version, against the shared vectors
+  # and with a fake transport. The second argument is a folder for the message
+  # state files it writes.
+  authforge_add_test_executable(messages_test tests/messages_test.cpp authforge_sdk.cpp)
+  add_test(
+    NAME messages
+    COMMAND messages_test "${CMAKE_CURRENT_SOURCE_DIR}/app_messages_vectors.json" "${CMAKE_CURRENT_BINARY_DIR}/messages-test"
+  )
+
   # The tests below need no private JSON reader, so they compile both SDK
   # sources instead of including authforge_offline.cpp.
 
