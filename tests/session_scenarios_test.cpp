@@ -503,7 +503,7 @@ private:
       requestNumber = requests_.size();
     }
     const auto payloadWith = [&](const std::string *text) {
-      return "{\"status\":\"failed\",\"error\":" + JsonString(signedError) +
+      return "{\"status\":\"failed\",\"error\":" + JsonString(signedError) + ",\"sessionToken\":\"\"" +
              (text != nullptr ? ",\"message\":" + JsonString(*text) : std::string()) + ",\"appId\":" +
              JsonString(app_.appId) + ",\"licenseKey\":" + JsonString(app_.licenseKey) + ",\"hwid\":" +
              JsonString(requestHwid) + ",\"nonce\":" +

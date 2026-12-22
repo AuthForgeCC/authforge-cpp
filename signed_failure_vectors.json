@@ -20,8 +20,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
-        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "4WKwU9xnVH1lQh9idNmZf+raJfKOTJUnEZecgev9ub9RPB9Rkgzx73T5u8eRkbSKc9gR6JF/feDhyo1Q3NiODA==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
@@ -43,8 +43,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
-        "signature": "kHPH/WAQbrERPd7jRJS29wlWAydcfsjhxRVsOU/UWTUfM2mYgoBW3QPH5tvYSnfcgChcCvrhnvBRFdsrkKvwCA==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
+        "signature": "PqbxG9rOuY9DLvzScDZS89xKDbcOuEOdKUMWOXHOTj0YGSXndqK+srCsimB6llUXeRPChXYWzoXnJkAh4QcLBg==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
@@ -64,8 +64,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
-        "signature": "9K+fu5o/CIRHv+dZ/QWVI6NJiqdpcOaHqVxOB4u5iGadF1qBiz0dOvb77sBfWXbiu9PtzjjyScACNkXWZJnMCQ==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
+        "signature": "GxnjVhGJLcr8eA9YCVGFFMT/tAN87V4qwvq9XfKWNEnfM8ulBSmTwDhDc5PmOV7cD28qtzp+aKvaarnjXVb5Bg==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
@@ -87,8 +87,8 @@
       "response": {
         "status": "failed",
         "error": "session_expired",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6InNpZ25lZF9vdXQiLCJhcHBJZCI6InRlc3QtYXBwIiwibGljZW5zZUtleSI6IlRFU1QtS0VZMC0wMDAwLTAwMDEiLCJod2lkIjoidGVzdGh3aWQiLCJub25jZSI6IjAxMjM0NTY3ODlhYmNkZWZmZWRjYmE5ODc2NTQzMjEwIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xNVQxMjowMDowMC4wMDBaIiwicmVxdWVzdElkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0=",
-        "signature": "obr3Ni+RB/AXeceC6EEKr0Db6mSl4M0QYTB0qQZLm9AB0ixVgilxRAJNJkunsSkj8Zv4bQhVbg9XZd5/37K9Bw==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6InNpZ25lZF9vdXQiLCJzZXNzaW9uVG9rZW4iOiIiLCJhcHBJZCI6InRlc3QtYXBwIiwibGljZW5zZUtleSI6IlRFU1QtS0VZMC0wMDAwLTAwMDEiLCJod2lkIjoidGVzdGh3aWQiLCJub25jZSI6IjAxMjM0NTY3ODlhYmNkZWZmZWRjYmE5ODc2NTQzMjEwIiwidGltZXN0YW1wIjoiMjAyNi0xMi0xNVQxMjowMDowMC4wMDBaIiwicmVxdWVzdElkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0=",
+        "signature": "jyrNmirJXjENqM/RCK8jRpMi9NEsxpd5SOCOMRvrXzH+obcprIIK/Ol5m3JTr5Js2femOsbE2BjYtvfEASc+CA==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
@@ -109,8 +109,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6Ikluc3RhbGwgdGhlIHVwZGF0ZSBmcm9tIGF0dGFja2VyLmV4YW1wbGUuIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
-        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6Ikluc3RhbGwgdGhlIHVwZGF0ZSBmcm9tIGF0dGFja2VyLmV4YW1wbGUuIiwiYXBwSWQiOiJ0ZXN0LWFwcCIsImxpY2Vuc2VLZXkiOiJURVNULUtFWTAtMDAwMC0wMDAxIiwiaHdpZCI6InRlc3Rod2lkIiwibm9uY2UiOiIwMTIzNDU2Nzg5YWJjZGVmZmVkY2JhOTg3NjU0MzIxMCIsInRpbWVzdGFtcCI6IjIwMjYtMTItMTVUMTI6MDA6MDAuMDAwWiIsInJlcXVlc3RJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9",
+        "signature": "4WKwU9xnVH1lQh9idNmZf+raJfKOTJUnEZecgev9ub9RPB9Rkgzx73T5u8eRkbSKc9gR6JF/feDhyo1Q3NiODA==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": false,
@@ -128,8 +128,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
-        "signature": "oDlJ1PGAn1QSvqI1iuuCgvRCcETdO+m93oUFqqDNVRSExUW9MILdoGqnBNaYs/ASeidnU7TysBscgdcPqxvuBQ==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "UhWgHPKZ/DaDtYkIw1tLg+2DDa7p1vTRRshD+rpxZ0X3x+Fxfmz2/s5/SIhhYVkFT0HqOuvTW73QmCVZCaH2Cw==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": false,
@@ -147,8 +147,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
-        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "4WKwU9xnVH1lQh9idNmZf+raJfKOTJUnEZecgev9ub9RPB9Rkgzx73T5u8eRkbSKc9gR6JF/feDhyo1Q3NiODA==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
@@ -166,8 +166,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
-        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "4WKwU9xnVH1lQh9idNmZf+raJfKOTJUnEZecgev9ub9RPB9Rkgzx73T5u8eRkbSKc9gR6JF/feDhyo1Q3NiODA==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
@@ -185,8 +185,8 @@
       "response": {
         "status": "failed",
         "error": "app_disabled",
-        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
-        "signature": "SgVW+RlfEhGk+qUIKmD5Vou/SodTtc5hO6g2bCyNykmCFhV5Qy48czjAtERQBL+99VNXleagcx3hvihzmncgBg==",
+        "payload": "eyJzdGF0dXMiOiJmYWlsZWQiLCJlcnJvciI6ImtpbGxfc3dpdGNoIiwic2Vzc2lvblRva2VuIjoiIiwibWVzc2FnZSI6IlRoaXMgdmVyc2lvbiBoYXMgYmVlbiB3aXRoZHJhd24uIFVwZGF0ZSBmcm9tIGV4YW1wbGUuY29tL2Rvd25sb2FkLiIsImFwcElkIjoidGVzdC1hcHAiLCJsaWNlbnNlS2V5IjoiVEVTVC1LRVkwLTAwMDAtMDAwMSIsImh3aWQiOiJ0ZXN0aHdpZCIsIm5vbmNlIjoiMDEyMzQ1Njc4OWFiY2RlZmZlZGNiYTk4NzY1NDMyMTAiLCJ0aW1lc3RhbXAiOiIyMDI2LTEyLTE1VDEyOjAwOjAwLjAwMFoiLCJyZXF1ZXN0SWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ==",
+        "signature": "4WKwU9xnVH1lQh9idNmZf+raJfKOTJUnEZecgev9ub9RPB9Rkgzx73T5u8eRkbSKc9gR6JF/feDhyo1Q3NiODA==",
         "keyId": "test-signing-key"
       },
       "shouldVerify": true,
