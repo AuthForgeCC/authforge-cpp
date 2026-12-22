@@ -790,7 +790,6 @@ private:
 
   static bool ExtractJsonValue(const std::string &json, const std::string &key, JsonValue &outValue);
   static std::optional<std::string> ExtractJsonString(const std::string &json, const std::string &key);
-  static std::optional<long long> ExtractJsonInt(const std::string &json, const std::string &key);
   static std::string BuildJsonBody(const std::vector<std::pair<std::string, std::string>> &pairs);
   static std::string EscapeJsonString(const std::string &value);
   static std::string UnescapeJsonString(const std::string &value, bool &ok);

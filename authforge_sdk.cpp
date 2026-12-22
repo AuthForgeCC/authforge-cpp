@@ -1624,13 +1624,20 @@ void AuthForgeClient::ApplySignedResponse(
     throw AuthForgeError("payload_not_json_object");
   }
   payloadJson = payloadTrimmed;
-  JsonValue nonceValue;
-  if (!ExtractJsonValue(payloadJson, "nonce", nonceValue)) {
-    nonceValue.value.clear();
-    nonceValue.isString = true;
-    nonceValue.exists = true;
+  // The nonce, the session token and the two expiry times below are read as
+  // direct members of the signed payload, never by searching its text for the
+  // quoted name: the payload also holds the license key and the device ID of
+  // the request, and a value that spells a member's name must not be taken
+  // for the member. A payload without a nonce, or one that cannot be read,
+  // matches no request.
+  std::string receivedNonce;
+  {
+    std::string value;
+    const JsonMemberState state = ReadTopLevelJsonMember(payloadJson, "nonce", value);
+    if (state == JsonMemberState::String || state == JsonMemberState::NotString) {
+      receivedNonce = Trim(value);
+    }
   }
-  std::string receivedNonce = Trim(nonceValue.value);
   if (receivedNonce != expectedNonce) {
     throw AuthForgeError("nonce_mismatch");
   }
@@ -1650,15 +1657,27 @@ void AuthForgeClient::ApplySignedResponse(
     }
   }
 
-  const std::optional<std::string> sessionTokenOpt = ExtractJsonString(payloadJson, "sessionToken");
-  const std::string sessionToken = sessionTokenOpt.has_value() ? Trim(*sessionTokenOpt) : "";
+  // A refusal the server signed (the kill switch, a sign-out) says
+  // "status":"failed" inside the payload. It is never a session, whatever the
+  // unsigned status beside the payload says: that one can be changed on the
+  // way. Not a verdict on the license either, so the code is a transient one.
+  {
+    std::string signedStatus;
+    if (ReadTopLevelJsonMember(payloadJson, "status", signedStatus) == JsonMemberState::String &&
+        ToLower(Trim(signedStatus)) == "failed") {
+      throw AuthForgeError("unexpected_response",
+                           "unexpected_response: the signed payload is a refusal, the answer says success");
+    }
+  }
+
+  const std::string sessionToken = Trim(TopLevelText(payloadJson, "sessionToken").value_or(""));
   if (sessionToken.empty()) {
     throw AuthForgeError("missing_sessionToken");
   }
 
   std::optional<long long> expiresIn = ExtractExpiresInFromSessionToken(sessionToken);
   if (!expiresIn.has_value()) {
-    expiresIn = ExtractJsonInt(payloadJson, "expiresIn");
+    expiresIn = TopLevelInt(payloadJson, "expiresIn");
   }
   if (!expiresIn.has_value()) {
     throw AuthForgeError("missing_expiresIn");
@@ -3066,27 +3085,6 @@ std::optional<std::string> AuthForgeClient::ExtractJsonString(const std::string 
   return Trim(value.value);
 }
 
-std::optional<long long> AuthForgeClient::ExtractJsonInt(const std::string &json, const std::string &key) {
-  JsonValue value;
-  if (!ExtractJsonValue(json, key, value) || !value.exists) {
-    return std::nullopt;
-  }
-  const std::string source = value.isString ? value.value : Trim(value.value);
-  if (source.empty()) {
-    return std::nullopt;
-  }
-  try {
-    std::size_t idx = 0;
-    const long long parsed = std::stoll(source, &idx, 10);
-    if (idx != source.size()) {
-      return std::nullopt;
-    }
-    return parsed;
-  } catch (...) {
-    return std::nullopt;
-  }
-}
-
 std::string AuthForgeClient::BuildJsonBody(const std::vector<std::pair<std::string, std::string>> &pairs) {
   std::ostringstream oss;
   oss << "{";
@@ -3373,7 +3371,9 @@ std::optional<long long> AuthForgeClient::ExtractExpiresInFromSessionToken(const
   if (!body.has_value()) {
     return std::nullopt;
   }
-  return ExtractJsonInt(*body, "exp");
+  // The token's own `exp` claim, not the first text in it that reads "exp":
+  // the claims also hold the license key and the device ID.
+  return TopLevelInt(*body, "exp");
 }
 
 void AuthForgeClient::VerifySignature(

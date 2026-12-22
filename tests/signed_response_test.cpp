@@ -108,10 +108,26 @@ public:
     return response;
   }
 
+  // The same answer with other unsigned text before the payload, for example
+  // "\"error\":\"app_disabled\"," as a refusal carries it.
+  Response RespondWith(const std::string &unsignedMembers, const std::string &payloadJson) const {
+    Response response = Respond(payloadJson);
+    response.body.insert(std::string("{\"status\":\"success\",").size(), unsignedMembers);
+    return response;
+  }
+
 private:
   std::array<unsigned char, crypto_sign_PUBLICKEYBYTES> publicKey_{};
   std::array<unsigned char, crypto_sign_SECRETKEYBYTES> secretKey_{};
 };
+
+std::string Base64Url(const std::string &text) {
+  std::string out(sodium_base64_encoded_len(text.size(), sodium_base64_VARIANT_URLSAFE_NO_PADDING), '\0');
+  sodium_bin2base64(out.data(), out.size(), reinterpret_cast<const unsigned char *>(text.data()), text.size(),
+                    sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+  out.pop_back();
+  return out;
+}
 
 // Payload with the members every signed response has, in the server's order.
 // `members` is appended after the nonce (",\"hwid\":..."); `leading` goes
@@ -760,6 +776,164 @@ void TestValidateFieldsAreTheSignedMembers(const Signer &signer) {
               Shown(s.client->GetLicenseVariablesJson()) + ")");
   }
 }
+
+// The kill switch's signed refusal as the server writes it
+// (public-auth/signed-failure.ts) for a request that named this license key,
+// device ID and nonce.
+std::string KillSwitchPayload(const std::string &licenseKey, const std::string &hwid) {
+  return "{\"status\":\"failed\",\"error\":\"kill_switch\",\"message\":\"This version has been withdrawn.\","
+         "\"appId\":\"app-local\",\"licenseKey\":\"" + licenseKey + "\",\"hwid\":\"" + hwid + "\",\"nonce\":\"" +
+         kNonce + "\",\"timestamp\":\"2026-12-15T12:00:00.000Z\","
+         "\"requestId\":\"00000000-0000-4000-8000-000000000001\"}";
+}
+
+// Login and ValidateLicense must both refuse the answer with `code`, as a
+// failure that says nothing about the license.
+void ExpectNoSession(const std::string &label, const Signer &signer, const Response &reply, const std::string &code,
+                     const std::string &licenseKey = kLicenseKey, const std::string &hwidOverride = kHwid) {
+  Session s(signer, hwidOverride);
+  s.Reply(reply);
+  const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(licenseKey);
+  Check(!validated.valid, label + ": ValidateLicense not valid");
+  Check(validated.errorCode == code, label + ": ValidateLicense errorCode " + code + " (got " + validated.errorCode + ")");
+  Check(validated.sessionToken.empty() && validated.sessionDataJson.empty() && validated.expiresIn == 0,
+        label + ": ValidateLicense exposes nothing from the refused payload");
+  Check(!s.client->Login(licenseKey), label + ": Login fails");
+  Check(!s.client->IsAuthenticated(), label + ": not authenticated");
+  Check(!s.client->GetSessionDataJson().has_value(), label + ": no session data stored");
+  Check(Access::SessionToken(*s.client).empty(), label + ": no session token stored");
+  Check(s.failures->size() == 1, label + ": onFailure called once (got " + std::to_string(s.failures->size()) + ")");
+  if (!s.failures->empty()) {
+    const Failure &failure = s.failures->front();
+    Check(failure.reason == "login_failed", label + ": reason login_failed");
+    Check(failure.code == code, label + ": code " + code + " (got " + failure.code + ")");
+    Check(!failure.fatal, label + ": not a verdict on the license");
+  }
+}
+
+// FIX-10 (AuthForge issue #221). A signed refusal is never a session, whatever
+// the unsigned status beside it says, and the session's own members are read
+// as members: a license key or a device ID that spells a member's name is
+// not taken for it.
+void TestSignedRefusalIsNeverASession(const Signer &signer) {
+  const std::string refusal = "\"error\":\"app_disabled\",";
+
+  // The refusal with its unsigned status changed to success.
+  ExpectNoSession("refusal as success", signer, signer.RespondWith(refusal, KillSwitchPayload(kLicenseKey, kHwid)),
+                  "unexpected_response");
+  ExpectNoSession("refusal as success, error removed", signer, signer.Respond(KillSwitchPayload(kLicenseKey, kHwid)),
+                  "unexpected_response");
+
+  // The case of the issue: the license key is the text sessionToken and the
+  // device ID has the form of a session token with an expiry of its own.
+  // Signature, nonce, device and key all match; a search for "sessionToken"
+  // in the payload's text finds the key's value and takes the device ID for
+  // the token.
+  const std::string tokenShaped = Base64Url("{\"exp\":4102444800}") + ".x";
+  ExpectNoSession("refusal as success, key sessionToken", signer,
+                  signer.RespondWith(refusal, KillSwitchPayload("sessionToken", tokenShaped)), "unexpected_response",
+                  "sessionToken", tokenShaped);
+
+  // The same payload without the signed status: only reading the members as
+  // members refuses it.
+  const std::string noStatus = "{\"appId\":\"app-local\",\"licenseKey\":\"sessionToken\",\"hwid\":\"" + tokenShaped +
+                               "\",\"nonce\":\"" + kNonce + "\",\"timestamp\":\"2026-12-15T12:00:00.000Z\"}";
+  ExpectNoSession("no sessionToken member, key sessionToken", signer, signer.Respond(noStatus), "missing_sessionToken",
+                  "sessionToken", tokenShaped);
+
+  // expiresIn: a token without an expiry of its own, a key that spells
+  // expiresIn and a device ID that is a number.
+  const std::string noExpiry = std::string("{\"sessionToken\":\"opaque\",\"licenseKey\":\"expiresIn\",") +
+                               "\"hwid\":\"4102444800\",\"nonce\":\"" + kNonce + "\"}";
+  ExpectNoSession("no expiresIn member, key expiresIn", signer, signer.Respond(noExpiry), "missing_expiresIn",
+                  "expiresIn", "4102444800");
+
+  // The expiry inside the token is its own member too: a claim whose value
+  // spells exp does not hide it.
+  {
+    const std::string token =
+        Base64Url("{\"appId\":\"app-local\",\"hwid\":\"exp\",\"ttl\":7200,\"exp\":1900000000}") + ".sig";
+    Session s(signer, "exp");
+    s.Reply(signer.Respond("{\"sessionToken\":\"" + token +
+                           "\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"hwid\":\"exp\",\"licenseKey\":\"" +
+                           kLicenseKey + "\",\"nonce\":\"" + kNonce + "\"}"));
+    const authforge::ValidateLicenseResult validated = s.client->ValidateLicense(kLicenseKey);
+    Check(validated.valid && validated.expiresIn == 1900000000,
+          "device ID exp: ValidateLicense reads the token's expiry (got " + validated.errorCode + ", " +
+              std::to_string(validated.expiresIn) + ")");
+    Check(s.client->Login(kLicenseKey) && s.failures->empty(), "device ID exp: Login succeeds");
+  }
+
+  // The nonce is its own member: a device ID that spells nonce, which the
+  // server writes before it, does not make every check-in a nonce_mismatch.
+  {
+    Session s(signer, "nonce");
+    const std::string named = ",\"hwid\":\"nonce\",\"licenseKey\":\"" + std::string(kLicenseKey) + "\"";
+    const auto payload = [&named](const std::string &token) {
+      return "{\"sessionToken\":\"" + token + "\",\"timestamp\":\"2026-12-01T00:00:00.000Z\",\"expiresIn\":1900000000" +
+             named + ",\"nonce\":\"" + kNonce + "\"}";
+    };
+    s.Reply(signer.Respond(payload("session.login.token")));
+    Check(s.client->Login(kLicenseKey), "device ID nonce: Login succeeds");
+    s.Reply(signer.Respond(payload("session.checkin.token")));
+    Check(Access::Tick(*s.client) && s.failures->empty(), "device ID nonce: check-in accepted");
+    Check(Access::SessionToken(*s.client) == "session.checkin.token", "device ID nonce: check-in stored");
+  }
+
+  // A payload without a nonce, or with another one, is still refused.
+  ExpectNoSession("no nonce member", signer,
+                  signer.Respond("{\"sessionToken\":\"session.login.token\",\"expiresIn\":1900000000}"),
+                  "nonce_mismatch");
+  ExpectNoSession("nonce only inside a variable", signer,
+                  signer.Respond(std::string("{\"sessionToken\":\"session.login.token\",\"expiresIn\":1900000000,") +
+                                 "\"appVariables\":{\"nonce\":\"" + kNonce + "\"}}"),
+                  "nonce_mismatch");
+
+  // A check-in and a renewal answered with the refusal as a success keep the
+  // session they have: the answer is not a verdict, and nothing is stored
+  // from it.
+  const std::string bound = Bound(Quoted(kHwid), Quoted(kLicenseKey));
+  {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.login.token", bound)));
+    Check(s.client->Login(kLicenseKey), "check-in: login succeeds");
+    s.Reply(signer.RespondWith(refusal, KillSwitchPayload(kLicenseKey, kHwid)));
+    Check(Access::Tick(*s.client), "check-in: refusal as success keeps the checks running");
+    Check(EndsWith(s.LastUrl(), "/auth/heartbeat"), "check-in: used /auth/heartbeat");
+    Check(s.client->IsAuthenticated(), "check-in: still authenticated");
+    Check(Access::SessionToken(*s.client) == "session.login.token", "check-in: session token unchanged");
+    Check(s.failures->size() == 1 && s.failures->front().reason == "heartbeat_failed" &&
+              s.failures->front().code == "unexpected_response" && !s.failures->front().fatal,
+          "check-in: reported once as the transient unexpected_response");
+  }
+  {
+    Session s(signer);
+    s.Reply(signer.Respond(Payload("session.login.token", bound)));
+    Check(s.client->Login(kLicenseKey), "renewal: login succeeds");
+    const Response expired = []() {
+      Response response;
+      response.transportOk = true;
+      response.status = 401;
+      response.body = "{\"status\":\"failed\",\"error\":\"session_expired\"}";
+      return response;
+    }();
+    const Response forged = signer.RespondWith(refusal, KillSwitchPayload(kLicenseKey, kHwid));
+    auto wire = s.wire;
+    Access::SetTransport(*s.client, [wire, expired, forged](const std::string &url, const std::string &body, long) {
+      std::lock_guard<std::mutex> guard(wire->mutex);
+      wire->urls.push_back(url);
+      wire->bodies.push_back(body);
+      return EndsWith(url, "/auth/renew") ? forged : expired;
+    });
+    Check(Access::Tick(*s.client), "renewal: refusal as success keeps the checks running");
+    Check(EndsWith(s.LastUrl(), "/auth/renew"), "renewal: the check-in's session_expired led to /auth/renew");
+    Check(s.client->IsAuthenticated(), "renewal: still authenticated");
+    Check(Access::SessionToken(*s.client) == "session.login.token", "renewal: session token unchanged");
+    Check(s.failures->size() == 1 && s.failures->front().reason == "heartbeat_failed" &&
+              s.failures->front().code == "unexpected_response" && !s.failures->front().fatal,
+          "renewal: reported once as the transient unexpected_response");
+  }
+}
 } // namespace
 
 int main() {
@@ -774,6 +948,7 @@ int main() {
   TestValidateFieldsAreTheSignedMembers(signer);
   TestResponseBinding(signer);
   TestSignedLifetime(signer);
+  TestSignedRefusalIsNeverASession(signer);
   TestSelfBanThrows(signer);
   TestBaseUrlRule(signer);
 
