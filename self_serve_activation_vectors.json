@@ -18,9 +18,10 @@
       "appSecret",
       "licenseKey",
       "hwid",
-      "nonce"
+      "nonce",
+      "hwidSource"
     ],
-    "note": "Body must carry exactly these fields: appId, appSecret and licenseKey from config, hwid equal to the HWID login() would send, and a fresh nonce from the SDK's existing generator."
+    "note": "Body must carry exactly these fields: appId, appSecret and licenseKey from config, hwid equal to the HWID login() would send, a fresh nonce from the SDK's existing generator, and hwidSource, which is \"override\" for a client built with the HWID override."
   },
   "expectations": {
     "activated": "Return success, write fileWritten byte-for-byte to path (atomically, creating parent directories), and leave the client authenticated with session kind 'offline' and the listed variables, exactly as login_from_file() would. No heartbeat starts.",

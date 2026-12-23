@@ -221,7 +221,9 @@ void CheckRequest(const std::string &label, const Config &config, const Request 
   std::vector<std::string> want = config.bodyFields;
   std::sort(keys.begin(), keys.end());
   std::sort(want.begin(), want.end());
-  Check(keys == want, label + ": body has exactly appId, appSecret, licenseKey, hwid, nonce (got " + request.body + ")");
+  Check(keys == want, label + ": body has exactly the vectors' bodyFields (got " + request.body + ")");
+  // The vector client is given its HWID, so the report says "override".
+  Check(Str(body.Get("hwidSource")) == "override", label + ": body hwidSource is override");
   Check(Str(body.Get("appId")) == config.appId, label + ": body appId");
   Check(Str(body.Get("appSecret")) == config.appSecret, label + ": body appSecret");
   Check(Str(body.Get("licenseKey")) == config.licenseKey, label + ": body licenseKey");
@@ -462,8 +464,8 @@ int main(int argc, char **argv) {
     if (!h.requests->empty()) {
       const Request &request = h.requests->front();
       Check(request.url == "http://127.0.0.1:9/auth/offline/activate", "no app secret: request URL (got " + request.url + ")");
-      Check(BodyKeys(request.body) == "appId,licenseKey,hwid,nonce",
-            "no app secret: body is appId, licenseKey, hwid, nonce (got " + request.body + ")");
+      Check(BodyKeys(request.body) == "appId,licenseKey,hwid,nonce,hwidSource",
+            "no app secret: body is appId, licenseKey, hwid, nonce, hwidSource (got " + request.body + ")");
       Check(request.body.find("appSecret") == std::string::npos, "no app secret: the body does not mention appSecret");
       Check(BodyField(request.body, "appId") == config.appId && BodyField(request.body, "licenseKey") == config.licenseKey &&
                 BodyField(request.body, "hwid") == config.hwid && IsHex32(BodyField(request.body, "nonce")),
@@ -489,8 +491,9 @@ int main(int argc, char **argv) {
     } catch (const std::exception &exc) {
       Check(false, std::string("with an app secret: activates (got ") + exc.what() + ")");
     }
-    Check(h.requests->size() == 1 && BodyKeys(h.requests->front().body) == "appId,appSecret,licenseKey,hwid,nonce",
-          "with an app secret: body is appId, appSecret, licenseKey, hwid, nonce (got " +
+    Check(h.requests->size() == 1 &&
+              BodyKeys(h.requests->front().body) == "appId,appSecret,licenseKey,hwid,nonce,hwidSource",
+          "with an app secret: body is appId, appSecret, licenseKey, hwid, nonce, hwidSource (got " +
               (h.requests->empty() ? std::string() : h.requests->front().body) + ")");
     Check(!h.requests->empty() && BodyField(h.requests->front().body, "appSecret") == config.appSecret,
           "with an app secret: the secret is sent");
@@ -526,7 +529,7 @@ int main(int argc, char **argv) {
     Check(code == "app_secret_required" && fatal, label + ": AuthForgeError(app_secret_required), definitive (got " + code + ")");
     Check(what == message, label + ": what() says what to change (got " + what + ")");
     Check(h.requests->size() == 1 && h.sleeps->empty(), label + ": one request, not retried");
-    Check(!h.requests->empty() && BodyKeys(h.requests->front().body) == "appId,licenseKey,hwid,nonce",
+    Check(!h.requests->empty() && BodyKeys(h.requests->front().body) == "appId,licenseKey,hwid,nonce,hwidSource",
           label + ": the request had no appSecret key");
     if (preexisting) {
       std::string onDisk;

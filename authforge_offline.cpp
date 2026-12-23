@@ -753,7 +753,7 @@ VerifyLicenseFileResult AuthForgeClient::VerifyLicenseFile(const std::string &pa
     result.error = std::string("read_error: ") + exc.what();
     return result;
   }
-  return authforge::VerifyLicenseFile(text, appId_, publicKeys_, hwid_, nowEpochMs);
+  return authforge::VerifyLicenseFile(text, appId_, publicKeys_, SettledHwid(), nowEpochMs);
 }
 
 bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
@@ -764,7 +764,7 @@ bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
     Fail("offline_login_failed", &exc, false);
     return false;
   }
-  const VerifyLicenseFileResult result = authforge::VerifyLicenseFile(text, appId_, publicKeys_, hwid_, 0);
+  const VerifyLicenseFileResult result = authforge::VerifyLicenseFile(text, appId_, publicKeys_, SettledHwid(), 0);
   if (!result.ok) {
     const std::runtime_error exc(result.error);
     Fail("offline_login_failed", &exc, false);
@@ -904,7 +904,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
     // the client has one; PostJson applies the same base URL, timeout and
     // retry policy (rate_limited with a fresh nonce, one network retry).
     const std::string nonce = nonce_();
-    const std::string body = WithAppVersion(BuildLicenseKeyBody(licenseKey, nonce));
+    const std::string body = WithHwidReport(WithAppVersion(BuildLicenseKeyBody(licenseKey, nonce)));
     // The nonce of the attempt that was answered: a signed refusal is checked
     // against it.
     std::string usedNonce = nonce;
@@ -925,7 +925,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
                 " error=" + (error.exists ? error.value : std::string("<missing>")));
       }
       // The kill switch answers this call with a refusal the server signed.
-      throw FailureFrom(response, RefusedRequest{licenseKey, hwid_, usedNonce});
+      throw FailureFrom(response, RefusedRequest{licenseKey, SettledHwid(), usedNonce});
     }
 
     JsonValue file;
@@ -943,7 +943,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
     // Verify before writing anything. The verifier's reason (bad_signature,
     // hwid_mismatch, wrong_app, ...) goes in the message only: the server's
     // own hwid_mismatch code means "no free seat", a different failure.
-    verified = authforge::VerifyLicenseFile(result.file, appId_, publicKeys_, hwid_, 0);
+    verified = authforge::VerifyLicenseFile(result.file, appId_, publicKeys_, SettledHwid(), 0);
     if (!verified.ok) {
       throw AuthForgeError("offline_file_rejected", "offline_file_rejected: " + verified.error);
     }
@@ -1200,7 +1200,7 @@ std::string AuthForgeClient::CreateActivationRequest(const ActivationRequestOpti
     sdk = options.sdk.empty() ? kActivationRequestSdkTag : options.sdk;
   }
   const std::string licenseKey = options.licenseKey.empty() ? licenseKey_ : options.licenseKey;
-  return FormatActivationRequest(appId_, hwid_, createdAt, machineName, os, sdk, licenseKey);
+  return FormatActivationRequest(appId_, SettledHwid(), createdAt, machineName, os, sdk, licenseKey);
 }
 
 } // namespace authforge

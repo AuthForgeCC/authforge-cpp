@@ -1078,19 +1078,16 @@ AuthForgeClient::AuthForgeClient(
   if (!trimmedOverride.empty()) {
     hwid_ = trimmedOverride;
     hwidSource_ = "override";
-  } else {
-    std::string reason;
-    if (const std::optional<std::string> machineId = ReadOsMachineId(reason); machineId.has_value()) {
-      hwid_ = HwidFromMachineId(appId_, *machineId);
-      hwidSource_ = "machine-id";
-    } else {
-      // The fallback is a different identity for the same machine: say so.
-      std::cerr << "AuthForge: could not read the OS machine id (" << reason
-                << "); using the legacy fingerprint as the HWID\n";
-      hwid_ = HwidFromMachineId(appId_, "legacy:" + ComputeLegacyFingerprint());
-      hwidSource_ = "legacy";
-    }
+    hwidSettled_.store(true, std::memory_order_release);
+  } else if (const MachineIdRead read = ReadMachineId(false); read.id.has_value()) {
+    hwid_ = HwidFromMachineId(appId_, *read.id);
+    hwidSource_ = "machine-id";
+    hwidRead_ = read.attempt >= 2 ? "retry" : "first";
+    hwidSettled_.store(true, std::memory_order_release);
   }
+  // Otherwise nothing is decided here. A machine id that cannot be read at
+  // this moment (a slow start at logon) is read once more at the first use
+  // of the HWID, and only then does the client fall back: see SettleHwid().
 
   // The server clamps the session TTL to 1h..7d (24h when not requested). A
   // background check at least half a TTL apart can miss the whole refresh
@@ -1262,7 +1259,7 @@ bool AuthForgeClient::SelfBan(
     std::string body = BuildJsonBody({
         {"appId", appId_},
         {"sessionToken", resolvedSessionToken},
-        {"hwid", hwid_},
+        {"hwid", SettledHwid()},
     });
     response = PostJson("/auth/selfban", appendFlags(body, revokeLicense, blacklistHwid, blacklistIp));
   } else {
@@ -1661,7 +1658,7 @@ void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
       {"appId", appId_},
       {"sessionToken", sessionToken},
       {"nonce", nonce},
-      {"hwid", hwid_},
+      {"hwid", SettledHwid()},
   });
   std::string usedNonce = nonce;
   const std::string response = PostJson("/auth/heartbeat", body, &usedNonce);
@@ -1738,7 +1735,7 @@ std::string AuthForgeClient::BuildLicenseKeyBody(const std::string &licenseKey, 
     fields.emplace_back("appSecret", appSecret_);
   }
   fields.emplace_back("licenseKey", licenseKey);
-  fields.emplace_back("hwid", hwid_);
+  fields.emplace_back("hwid", SettledHwid());
   fields.emplace_back("nonce", nonce);
   return BuildJsonBody(fields);
 }
@@ -1758,7 +1755,7 @@ std::string AuthForgeClient::BuildValidateBody(const std::string &licenseKey, co
     body.pop_back();
     body += ",\"ttlSeconds\":" + std::to_string(ttlSeconds_) + "}";
   }
-  return WithAppVersion(std::move(body));
+  return WithHwidReport(WithAppVersion(std::move(body)));
 }
 
 // Adds appVersion as the last member of a request body when the app gave its
@@ -1772,6 +1769,17 @@ std::string AuthForgeClient::WithAppVersion(std::string body) const {
   if (!version.empty() && body.size() >= 2 && body.back() == '}') {
     body.back() = ',';
     body += BuildJsonBody({{"appVersion", version}}).substr(1);
+  }
+  return body;
+}
+
+// What the request says about the HWID it carries, after every member 3.2.0
+// sent. The server records the words in the auth log and decides nothing
+// from them.
+std::string AuthForgeClient::WithHwidReport(std::string body) const {
+  if (body.size() >= 2 && body.back() == '}') {
+    body.back() = ',';
+    body += BuildJsonBody(HwidReport()).substr(1);
   }
   return body;
 }
@@ -1797,7 +1805,7 @@ void AuthForgeClient::ApplySignedResponse(
     // A refusal the server signed is bound to this request: this device, the
     // license key the request named (for a check-in, the session's) and the
     // nonce of the attempt that was answered.
-    throw FailureFrom(responseJson, RefusedRequest{licenseKey, hwid_, expectedNonce});
+    throw FailureFrom(responseJson, RefusedRequest{licenseKey, SettledHwid(), expectedNonce});
   }
 
   const std::optional<std::string> rawPayloadOpt = ExtractJsonString(responseJson, "payload");
@@ -1857,7 +1865,7 @@ void AuthForgeClient::ApplySignedResponse(
   // proxy could answer every machine with the response issued for one
   // purchased license. Older servers omit both members.
   {
-    const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", hwid_);
+    const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", SettledHwid());
     const bool sameLicense = !licenseKey.has_value() || SignedMemberMatches(payloadJson, "licenseKey", *licenseKey);
     if (!sameDevice || !sameLicense) {
       throw AuthForgeError("signature_mismatch",
@@ -2899,8 +2907,44 @@ std::optional<std::string> AuthForgeClient::ParseRegQueryMachineGuid(const std::
   return std::nullopt;
 }
 
-std::optional<std::string> AuthForgeClient::ReadOsMachineId(std::string &reason) noexcept {
+namespace {
+
+// The words a request may say about its HWID (hwid_vectors.json, "report").
+// Inside functions, so that a client created while other globals are still
+// being initialized finds them ready.
+const std::vector<std::string> &HwidSources() {
+  static const std::vector<std::string> words = {"machine-id", "legacy", "override"};
+  return words;
+}
+const std::vector<std::string> &HwidReads() {
+  static const std::vector<std::string> words = {"first", "retry", "late"};
+  return words;
+}
+const std::vector<std::string> &HwidFallbackReasons() {
+  static const std::vector<std::string> words = {"no-source", "no-file", "bad-file", "not-started", "timeout",
+                                                 "failed",    "no-id",   "registry", "error"};
+  return words;
+}
+const std::vector<std::string> &HwidFallbackAddresses() {
+  static const std::vector<std::string> words = {"found", "none"};
+  return words;
+}
+
+bool IsWordOf(const std::vector<std::string> &list, const std::string &word) {
+  return std::find(list.begin(), list.end(), word) != list.end();
+}
+
+} // namespace
+
+AuthForgeClient::MachineIdRead AuthForgeClient::ReadOsMachineId(bool late) noexcept {
+  MachineIdRead read;
   try {
+    const auto failed = [&read](const std::string &reason, const char *code) {
+      read.id.reset();
+      read.reason = reason;
+      read.code = code;
+      return read;
+    };
 #if defined(__APPLE__)
     const std::vector<std::string> args = {"-rd1", "-c", "IOPlatformExpertDevice"};
     // An unknown exit status (the app ignores SIGCHLD) counts as success, as
@@ -2908,35 +2952,34 @@ std::optional<std::string> AuthForgeClient::ReadOsMachineId(std::string &reason)
     const auto ran = [](const ProcessRun &run) {
       return run.started && !run.timedOut && (!run.statusKnown || run.exitedZero);
     };
-    ProcessRun run = RunProcess("/usr/sbin/ioreg", args, std::chrono::seconds(2));
-    if (!ran(run)) {
+    ProcessRun run = RunProcess("/usr/sbin/ioreg", args, std::chrono::seconds(late ? 5 : 2));
+    if (!late && !ran(run)) {
       // A loaded machine at login can take longer than 2 s: one more try.
       run = RunProcess("/usr/sbin/ioreg", args, std::chrono::seconds(5));
+      read.attempt = 2;
     }
     if (!run.started) {
-      reason = "/usr/sbin/ioreg could not be started";
-      return std::nullopt;
+      return failed("/usr/sbin/ioreg could not be started", "not-started");
     }
     if (run.timedOut) {
-      reason = "/usr/sbin/ioreg did not finish within 5 s";
-      return std::nullopt;
+      return failed("/usr/sbin/ioreg did not finish within 5 s", "timeout");
     }
     if (!ran(run)) {
-      reason = "/usr/sbin/ioreg exited with status " + std::to_string(run.exitCode);
-      return std::nullopt;
+      return failed("/usr/sbin/ioreg exited with status " + std::to_string(run.exitCode), "failed");
     }
     const std::optional<std::string> raw = ParseIoregPlatformUuid(run.output);
     if (!raw.has_value()) {
-      reason = "ioreg reported no IOPlatformUUID";
-      return std::nullopt;
+      return failed("ioreg reported no IOPlatformUUID", "no-id");
     }
-    std::optional<std::string> id = NormalizeMachineId(*raw);
-    if (!id.has_value()) {
-      reason = "IOPlatformUUID is not a valid machine id";
+    read.id = NormalizeMachineId(*raw);
+    if (!read.id.has_value()) {
+      return failed("IOPlatformUUID is not a valid machine id", "no-id");
     }
-    return id;
+    return read;
 #elif defined(__linux__)
+    (void)late;
     std::string problems;
+    bool invalid = false;
     for (const char *path : {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
       std::ifstream file(path, std::ios::in | std::ios::binary);
       if (!file) {
@@ -2946,42 +2989,139 @@ std::optional<std::string> AuthForgeClient::ReadOsMachineId(std::string &reason)
       std::ostringstream content;
       content << file.rdbuf();
       if (std::optional<std::string> id = NormalizeMachineId(content.str()); id.has_value()) {
-        return id;
+        read.id = std::move(id);
+        return read;
       }
       problems += (problems.empty() ? "" : "; ") + std::string(path) + " is not a valid machine id";
+      invalid = true;
     }
-    reason = problems;
-    return std::nullopt;
+    return failed(problems, invalid ? "bad-file" : "no-file");
 #elif defined(_WIN32)
+    (void)late;
     char buffer[256] = {};
     DWORD size = sizeof(buffer);
     const LONG rc = RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid",
                                  RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, buffer, &size);
     if (rc != ERROR_SUCCESS) {
-      reason = "HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid could not be read (error " + std::to_string(rc) + ")";
-      return std::nullopt;
+      return failed("HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid could not be read (error " +
+                        std::to_string(rc) + ")",
+                    "registry");
     }
     buffer[sizeof(buffer) - 1] = '\0';
-    std::optional<std::string> id = NormalizeMachineId(std::string(buffer));
-    if (!id.has_value()) {
-      reason = "MachineGuid is not a valid machine id";
+    read.id = NormalizeMachineId(std::string(buffer));
+    if (!read.id.has_value()) {
+      return failed("MachineGuid is not a valid machine id", "no-id");
     }
-    return id;
+    return read;
 #else
-    reason = "no machine id source is known on this platform";
-    return std::nullopt;
+    (void)late;
+    return failed("no machine id source is known on this platform", "no-source");
 #endif
   } catch (...) {
-    reason = "unexpected error";
-    return std::nullopt;
+    read.id.reset();
+    try {
+      read.reason = "unexpected error";
+      read.code = "error";
+    } catch (...) {
+    }
+    return read;
   }
 }
 
-std::string AuthForgeClient::ComputeLegacyFingerprint() const {
-  const std::string mac = SafeMacAddress();
+AuthForgeClient::HwidTestHooks &AuthForgeClient::HwidHooks() noexcept {
+  static HwidTestHooks hooks;
+  return hooks;
+}
+
+AuthForgeClient::MachineIdRead AuthForgeClient::ReadMachineId(bool late) {
+  const HwidTestHooks &hooks = HwidHooks();
+  return hooks.readMachineId ? hooks.readMachineId(late) : ReadOsMachineId(late);
+}
+
+void AuthForgeClient::SettleHwid() const {
+  std::lock_guard<std::mutex> guard(hwidLock_);
+  if (hwidSettled_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  // Everything is worked out first and stored at the end, so a client is
+  // either undecided or decided, never halfway.
+  MachineIdRead read = ReadMachineId(true);
+  std::string hwid;
+  std::string source;
+  std::string readWord;
+  std::string reason;
+  std::string address;
+  if (read.id.has_value()) {
+    hwid = HwidFromMachineId(appId_, *read.id);
+    source = "machine-id";
+    readWord = "late";
+  } else {
+    hwid = HwidFromMachineId(appId_, "legacy:" + ComputeLegacyFingerprint(&address));
+    source = "legacy";
+    // Only a word of the list is ever reported.
+    reason = IsWordOf(HwidFallbackReasons(), read.code) ? read.code : std::string("error");
+    // The fallback is a different identity for the same machine: say so.
+    std::cerr << "AuthForge: could not read the OS machine id (" << read.reason
+              << "); using the legacy fingerprint as the HWID\n";
+  }
+  hwid_.swap(hwid);
+  hwidSource_.swap(source);
+  hwidRead_.swap(readWord);
+  hwidFallbackReason_.swap(reason);
+  hwidFallbackAddress_.swap(address);
+  hwidSettled_.store(true, std::memory_order_release);
+}
+
+const std::vector<std::string> &AuthForgeClient::HwidReportWords(const std::string &list) {
+  if (list == "sources") {
+    return HwidSources();
+  }
+  if (list == "reads") {
+    return HwidReads();
+  }
+  if (list == "fallbackReasons") {
+    return HwidFallbackReasons();
+  }
+  if (list == "fallbackAddresses") {
+    return HwidFallbackAddresses();
+  }
+  throw std::invalid_argument("unknown HWID report list: " + list);
+}
+
+std::vector<std::pair<std::string, std::string>> AuthForgeClient::HwidReportFields(
+    const std::string &source, const std::string &read, const std::string &reason, const std::string &address) {
+  const auto word = [](const std::vector<std::string> &list, const std::string &value, const char *name) {
+    if (!IsWordOf(list, value)) {
+      throw std::invalid_argument(std::string(name) + " is not a word of the HWID report");
+    }
+    return value;
+  };
+  std::vector<std::pair<std::string, std::string>> fields;
+  fields.emplace_back("hwidSource", word(HwidSources(), source, "source"));
+  if (source == "machine-id") {
+    fields.emplace_back("hwidRead", word(HwidReads(), read, "read"));
+  } else if (source == "legacy") {
+    fields.emplace_back("hwidFallbackReason", word(HwidFallbackReasons(), reason, "reason"));
+    fields.emplace_back("hwidFallbackAddress", word(HwidFallbackAddresses(), address, "address"));
+  }
+  return fields;
+}
+
+std::vector<std::pair<std::string, std::string>> AuthForgeClient::HwidReport() const {
+  SettledHwid();
+  return HwidReportFields(hwidSource_, hwidRead_, hwidFallbackReason_, hwidFallbackAddress_);
+}
+
+std::string AuthForgeClient::ComputeLegacyFingerprint(std::string *address) const {
+  const HwidTestHooks &hooks = HwidHooks();
+  const std::string mac = hooks.macAddress ? hooks.macAddress() : SafeMacAddress();
   const std::string cpu = SafeCpuInfo();
-  const std::string disk = SafeDiskSerial();
+  const std::string disk = hooks.diskSerial ? hooks.diskSerial() : SafeDiskSerial();
   const std::string material = "mac:" + mac + "|cpu:" + cpu + "|disk:" + disk;
+  if (address != nullptr) {
+    const bool zeros = !mac.empty() && mac.find_first_not_of('0') == std::string::npos;
+    *address = (mac.empty() || mac == "mac-unavailable" || zeros) ? "none" : "found";
+  }
   return Sha256Hex(material);
 }
 

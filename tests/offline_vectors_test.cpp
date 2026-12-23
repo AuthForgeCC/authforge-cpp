@@ -304,7 +304,9 @@ int main(int argc, char **argv) {
       for (const auto &entry : body.object) {
         keys += (keys.empty() ? "" : ",") + entry.first;
       }
-      Check(keys == "appId,licenseKey,hwid,nonce", "Login without an app secret sends no appSecret key (got " + keys + ")");
+      // hwidSource: the client says where its HWID came from (since 3.3.0).
+      Check(keys == "appId,licenseKey,hwid,nonce,hwidSource",
+            "Login without an app secret sends no appSecret key (got " + keys + ")");
       Check(Str(body.Get("licenseKey")) == "XXXX-XXXX-XXXX-XXXX" && Str(body.Get("hwid")) == t.client->GetHwid(),
             "Login without an app secret sends the key and the HWID");
     }

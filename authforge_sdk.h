@@ -590,14 +590,25 @@ public:
   /// The HWID this client sends to AuthForge (or hwidOverride). Customers on
   /// air-gapped machines report this value to the operator so an offline
   /// `.authforge` file can be bound to it.
-  const std::string &GetHwid() const noexcept { return hwid_; }
+  ///
+  /// When the OS machine id could not be read in the constructor, the first
+  /// call that needs the HWID (this one included) reads it once more before
+  /// the SDK falls back to the legacy fingerprint; on macOS that read can
+  /// take up to 5 s. From then on the HWID is fixed for the life of the
+  /// client, and the reference stays valid and unchanged for as long.
+  const std::string &GetHwid() const noexcept { return SettledHwid(); }
 
   /// Where GetHwid() comes from: "machine-id" (the OS machine id: macOS
   /// IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid), "legacy"
   /// (the pre-2.0 MAC + CPU + disk fingerprint, used only when no machine id
-  /// can be read; the constructor then writes the reason to stderr) or
-  /// "override" (hwidOverride).
-  const std::string &GetHwidSource() const noexcept { return hwidSource_; }
+  /// could be read in the constructor and again at the first use of the
+  /// HWID; the reason is then written to stderr) or "override"
+  /// (hwidOverride). Like GetHwid(), the first call may read the machine id
+  /// once more.
+  const std::string &GetHwidSource() const noexcept {
+    SettledHwid();
+    return hwidSource_;
+  }
 
   /// Build an activation request (`.authforge-request`) for this machine.
   /// No network, no session, no app secret. machineName is omitted unless
@@ -781,6 +792,10 @@ private:
   std::string BuildValidateBody(const std::string &licenseKey, const std::string &nonce,
                                 const std::string &sessionToken = "") const;
   std::string WithAppVersion(std::string body) const;
+  /// Adds what the client says about the HWID it sends (HwidReport) as the
+  /// last members of the body of a login, a validate-only call, a renewal or
+  /// an offline activation. A check-in and a self-ban never carry it.
+  std::string WithHwidReport(std::string body) const;
   /// The messages of the latest signed payload that have not ended. Caller
   /// holds lock_.
   std::vector<AppMessage> CurrentMessagesLocked() const;
@@ -833,10 +848,59 @@ private:
   // /etc/machine-id, Windows MachineGuid) or "legacy:" + the legacy
   // fingerprint when none can be read. Identical across every AuthForge SDK;
   // pinned by hwid_vectors.json.
-  /// First valid OS machine id, normalized; std::nullopt (and why in
-  /// `reason`) when none. macOS runs /usr/sbin/ioreg with a 2 s deadline and
-  /// once more with 5 s when that fails.
-  static std::optional<std::string> ReadOsMachineId(std::string &reason) noexcept;
+  /// What one read of the OS machine id gave.
+  struct MachineIdRead {
+    /// The id, normalized; std::nullopt when none could be read.
+    std::optional<std::string> id;
+    /// Without an id: why, in words, for the warning on stderr.
+    std::string reason;
+    /// Without an id: why, as a word of the hwidFallbackReason list.
+    std::string code;
+    /// 2 when the second run of a command gave the id.
+    int attempt = 1;
+  };
+  /// First valid OS machine id. In the constructor (`late` false) macOS runs
+  /// /usr/sbin/ioreg with a 2 s deadline and once more with 5 s when that
+  /// fails. The read at the first use of the HWID (`late` true) is one run
+  /// with 5 s. Linux reads its two files and Windows the registry value,
+  /// once each time.
+  static MachineIdRead ReadOsMachineId(bool late) noexcept;
+  /// ReadOsMachineId, or the stand-in a test installed (HwidHooks).
+  static MachineIdRead ReadMachineId(bool late);
+  /// Test seams, empty outside the tests (tests/hwid_vectors_test.cpp sets
+  /// them before it creates a client and clears them after): a stand-in for
+  /// the read of the OS machine id, and for the network address and the
+  /// disk serial of the legacy fingerprint.
+  struct HwidTestHooks {
+    std::function<MachineIdRead(bool late)> readMachineId;
+    std::function<std::string()> macAddress;
+    std::function<std::string()> diskSerial;
+  };
+  static HwidTestHooks &HwidHooks() noexcept;
+  /// Decides the HWID of a client whose machine id could not be read in the
+  /// constructor: reads it once more and, only when that fails too, falls
+  /// back to the legacy fingerprint and writes the warning. Runs once, under
+  /// hwidLock_; afterwards hwid_ and what is reported with it never change.
+  /// Throws only when memory runs out; nothing is decided then.
+  void SettleHwid() const;
+  /// hwid_, settled first.
+  const std::string &SettledHwid() const {
+    if (!hwidSettled_.load(std::memory_order_acquire)) {
+      SettleHwid();
+    }
+    return hwid_;
+  }
+  /// The request members that say where the HWID came from: hwidSource, and
+  /// with it hwidRead ("machine-id") or hwidFallbackReason and
+  /// hwidFallbackAddress ("legacy"). Fixed words only (HwidReportWords);
+  /// std::invalid_argument for any other.
+  static std::vector<std::pair<std::string, std::string>> HwidReportFields(
+      const std::string &source, const std::string &read, const std::string &reason, const std::string &address);
+  /// The words of one list of the report: "sources", "reads",
+  /// "fallbackReasons" or "fallbackAddresses" (as hwid_vectors.json names them).
+  static const std::vector<std::string> &HwidReportWords(const std::string &list);
+  /// HwidReportFields for this client's settled HWID.
+  std::vector<std::pair<std::string, std::string>> HwidReport() const;
   /// sha256 hex of "authforge-hwid-v2|" + appId + "|" + machineId (machineId as given).
   static std::string HwidFromMachineId(const std::string &appId, const std::string &machineId);
   /// Trim ASCII whitespace and lowercase; std::nullopt unless 8..128 chars of
@@ -849,8 +913,10 @@ private:
 
   // Legacy (pre-2.0) fingerprint: sha256 of MAC, CPU and disk serial. Kept
   // byte-for-byte unchanged; only used as the HWID v2 fallback when no OS
-  // machine id is available.
-  std::string ComputeLegacyFingerprint() const;
+  // machine id is available. `address`, when given, receives "found" or
+  // "none": whether the fingerprint has a network address (not the
+  // "mac-unavailable" constant and not all zeros).
+  std::string ComputeLegacyFingerprint(std::string *address = nullptr) const;
   std::string SafeMacAddress() const;
   std::string SafeCpuInfo() const;
   std::string SafeDiskSerial() const;
@@ -955,9 +1021,20 @@ private:
   std::string licenseVariablesJson_;
   bool authenticated_ = false;
   SessionKind sessionKind_ = SessionKind::None;
-  std::string hwid_;
+  // The HWID and what is reported with it. Written in the constructor, or
+  // once by SettleHwid() under hwidLock_ when the machine id could not be
+  // read there; never changed after hwidSettled_ is true, so GetHwid() can
+  // hand out a reference.
+  mutable std::string hwid_;
   // "machine-id", "legacy" or "override".
-  std::string hwidSource_;
+  mutable std::string hwidSource_;
+  // With "machine-id": "first", "retry" or "late".
+  mutable std::string hwidRead_;
+  // With "legacy": a word of the fallbackReasons list, and "found" or "none".
+  mutable std::string hwidFallbackReason_;
+  mutable std::string hwidFallbackAddress_;
+  mutable std::mutex hwidLock_;
+  mutable std::atomic<bool> hwidSettled_{false};
   std::optional<OfflineLicense> offlineLicense_;
   std::optional<AuthForgeFailure> lastFailure_;
   std::unordered_set<std::string> knownServerErrors_ = {

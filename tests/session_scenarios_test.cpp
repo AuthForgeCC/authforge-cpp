@@ -618,6 +618,7 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
   Access::SetSleep(*client, [](std::chrono::seconds) {});
 
   std::optional<std::string> scenarioHwid;
+  std::optional<std::string> scenarioHwidSource;
   std::unordered_set<std::string> seenNonces;
   for (const JsonNode &step : Member(scenario, "steps").array) {
     const std::string label = name + " / " + Str(step, "name");
@@ -682,6 +683,15 @@ void RunScenario(const JsonNode &root, const JsonNode &scenario, const Signer &s
             Check(value == app.licenseKey, at + ": licenseKey");
           } else if (rule == "$hwid") {
             Check(scenarioHwid.has_value() && value == *scenarioHwid, at + ": hwid is the scenario's first");
+          } else if (rule == "$hwidSource") {
+            // One of the three words, and the same in every request of the
+            // scenario that carries it.
+            if (!scenarioHwidSource.has_value()) {
+              scenarioHwidSource = value;
+            }
+            Check(value == "machine-id" || value == "legacy" || value == "override",
+                  at + ": hwidSource is machine-id, legacy or override (got " + value + ")");
+            Check(value == *scenarioHwidSource, at + ": hwidSource is the scenario's first");
           } else if (rule == "$nonce") {
             Check(value.size() >= 8 && value.size() <= 128, at + ": nonce of 8 to 128 characters");
             Check(seenNonces.count(value) == 0, at + ": nonce not sent before in the scenario (" + value + ")");

@@ -417,10 +417,16 @@ std::string BodyKeys(const std::string &body) {
   }
 }
 
-// The app's own version: the last member of the bodies of Login,
-// ValidateLicense, a renewal and ActivateOffline, and nowhere else. Without
-// one, TestOptionalAppSecret pins the bodies byte for byte. A renewal also
-// shows the session it renews, after the nonce.
+// What a login, a validate-only call, a renewal and an offline activation say
+// about the HWID they carry, as the last member of the body. The clients of
+// these tests are given their HWID (hwidOverride), so it is "override";
+// hwid_vectors_test covers the other sources.
+const std::string kHwidReport = ",\"hwidSource\":\"override\"";
+
+// The app's own version: the last member before the HWID report in the
+// bodies of Login, ValidateLicense, a renewal and ActivateOffline, and
+// nowhere else. Without one, TestOptionalAppSecret pins the bodies byte for
+// byte. A renewal also shows the session it renews, after the nonce.
 void TestAppVersion(const Vector &validateSuccess) {
   const std::string nonce = "nonce-validate-001";
   const std::string key = "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
@@ -455,15 +461,18 @@ void TestAppVersion(const Vector &validateSuccess) {
         Check(false, label + ": six requests (got " + std::to_string(bodies.size()) + ")");
         continue;
       }
-      const std::string tail = std::string(ttl > 0 ? ",\"ttlSeconds\":7200" : "") + c.member + "}";
+      const std::string tail = std::string(ttl > 0 ? ",\"ttlSeconds\":7200" : "") + c.member + kHwidReport + "}";
       const std::string session = key + tail;
       Check(bodies[0] == session, label + ": Login body (got " + bodies[0] + ")");
       Check(bodies[1] == session, label + ": ValidateLicense body (got " + bodies[1] + ")");
       Check(bodies[3] == key + ",\"sessionToken\":\"session.validate.token\"" + tail,
             label + ": renewal body (got " + bodies[3] + ")");
-      Check(bodies[4] == key + c.member + "}", label + ": ActivateOffline body (got " + bodies[4] + ")");
+      Check(bodies[4] == key + c.member + kHwidReport + "}", label + ": ActivateOffline body (got " + bodies[4] + ")");
       Check(bodies[2].find("appVersion") == std::string::npos, label + ": not in a check-in (got " + bodies[2] + ")");
       Check(bodies[5].find("appVersion") == std::string::npos, label + ": not in a self-ban (got " + bodies[5] + ")");
+      // Nor the HWID report: a check-in and a self-ban carry the HWID alone.
+      Check(bodies[2].find("hwidSource") == std::string::npos, label + ": no HWID report in a check-in (got " + bodies[2] + ")");
+      Check(bodies[5].find("hwidSource") == std::string::npos, label + ": no HWID report in a self-ban (got " + bodies[5] + ")");
     }
   }
 }
@@ -510,20 +519,20 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
       Check(false, label + ": six requests (got " + std::to_string(bodies.size()) + ")");
       continue;
     }
-    Check(bodies[0] == keyBody + "}", label + ": Login body (got " + bodies[0] + ")");
-    Check(bodies[1] == keyBody + "}", label + ": ValidateLicense body (got " + bodies[1] + ")");
+    Check(bodies[0] == keyBody + kHwidReport + "}", label + ": Login body (got " + bodies[0] + ")");
+    Check(bodies[1] == keyBody + kHwidReport + "}", label + ": ValidateLicense body (got " + bodies[1] + ")");
     // The renewal shows the session the login stored (the vector's token).
-    Check(bodies[3] == keyBody + ",\"sessionToken\":\"session.validate.token\"}",
+    Check(bodies[3] == keyBody + ",\"sessionToken\":\"session.validate.token\"" + kHwidReport + "}",
           label + ": renewal body (got " + bodies[3] + ")");
     Check(bodies[5] == keyBody + ",\"revokeLicense\":false,\"blacklistHwid\":true,\"blacklistIp\":false}",
           label + ": SelfBan body before a session (got " + bodies[5] + ")");
     for (const std::size_t index : {std::size_t{0}, std::size_t{1}}) {
-      Check(BodyKeys(bodies[index]) == keyOnly,
-            label + ": request " + std::to_string(index + 1) + " keys are " + keyOnly + " (got " +
+      Check(BodyKeys(bodies[index]) == keyOnly + ",hwidSource",
+            label + ": request " + std::to_string(index + 1) + " keys are " + keyOnly + ",hwidSource (got " +
                 BodyKeys(bodies[index]) + ")");
     }
-    Check(BodyKeys(bodies[3]) == keyOnly + ",sessionToken",
-          label + ": renewal keys are " + keyOnly + ",sessionToken (got " + BodyKeys(bodies[3]) + ")");
+    Check(BodyKeys(bodies[3]) == keyOnly + ",sessionToken,hwidSource",
+          label + ": renewal keys are " + keyOnly + ",sessionToken,hwidSource (got " + BodyKeys(bodies[3]) + ")");
     Check(BodyKeys(bodies[5]) == keyOnly + ",revokeLicense,blacklistHwid,blacklistIp",
           label + ": SelfBan keys before a session (got " + BodyKeys(bodies[5]) + ")");
     // A check-in and a self-ban with a session never carried the secret.
@@ -550,7 +559,7 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
     const std::string secretField = withSecret ? "\"appSecret\":\"secret-test\"," : "";
     const std::string want = "{\"appId\":\"app-test\"," + secretField +
                              "\"licenseKey\":\"KEY-0000\",\"hwid\":\"hwid-test\",\"nonce\":\"" + nonce +
-                             "\",\"ttlSeconds\":7200}";
+                             "\",\"ttlSeconds\":7200" + kHwidReport + "}";
     Check(bodies.size() == 1 && bodies[0] == want, label + ": body (got " + (bodies.empty() ? "" : bodies[0]) + ")");
   }
 
@@ -567,7 +576,7 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
     Check(!client.Login("KEY-0000"), "key list constructor without an app secret: Login refused by the fake server");
     const auto last = client.GetLastFailure();
     Check(last.has_value() && last->code == "invalid_key", "key list constructor without an app secret: invalid_key");
-    Check(bodies->size() == 1 && BodyKeys(bodies->front()) == "appId,licenseKey,hwid,nonce",
+    Check(bodies->size() == 1 && BodyKeys(bodies->front()) == "appId,licenseKey,hwid,nonce,hwidSource",
           "key list constructor without an app secret: no appSecret key (got " +
               (bodies->empty() ? std::string() : bodies->front()) + ")");
   }
@@ -632,7 +641,8 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
     Check(h.server->Requests() == 1, label + ": one request (got " + std::to_string(h.server->Requests()) + ")");
     Check(h.Sleeps().empty(), label + ": no retry delay (got " + Join(h.Sleeps()) + ")");
     Check(!h.client->IsAuthenticated(), label + ": not authenticated");
-    Check(BodyKeys(h.Bodies().front()) == "appId,licenseKey,hwid,nonce", label + ": the request had no appSecret key");
+    Check(BodyKeys(h.Bodies().front()) == "appId,licenseKey,hwid,nonce,hwidSource",
+          label + ": the request had no appSecret key");
   }
   {
     // Without onFailure: false, nothing on stderr, no exit, and
@@ -665,7 +675,7 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
     Check(h.server->Requests() == 1 && h.Sleeps().empty(), "ValidateLicense app_secret_required: one request");
     Check(h.recorder->Records().empty() && !h.client->GetLastFailure().has_value(),
           "ValidateLicense app_secret_required: onFailure not called, no last failure");
-    Check(BodyKeys(h.Bodies().front()) == "appId,licenseKey,hwid,nonce",
+    Check(BodyKeys(h.Bodies().front()) == "appId,licenseKey,hwid,nonce,hwidSource",
           "ValidateLicense app_secret_required: the request had no appSecret key");
   }
 
@@ -717,8 +727,8 @@ void TestOptionalAppSecret(const Vector &validateSuccess) {
               last->message == kAppSecretRequiredMessage,
           label + ": GetLastFailure() has the code and the message");
     Check(h.server->Paths() == wantPaths && h.Sleeps().empty(), label + ": one renewal, not retried");
-    // The session it renews is the only key a renewal adds.
-    Check(BodyKeys(h.Bodies().back()) == "appId,licenseKey,hwid,nonce,sessionToken",
+    // The session it renews is the only key a renewal adds to a login's.
+    Check(BodyKeys(h.Bodies().back()) == "appId,licenseKey,hwid,nonce,sessionToken,hwidSource",
           label + ": the renewal had no appSecret key (got " + h.Bodies().back() + ")");
     Check(!h.client->IsAuthenticated() && h.client->GetSessionKind() == authforge::SessionKind::None,
           label + ": session ended");
@@ -1131,10 +1141,10 @@ int main(int argc, char **argv) {
       const std::string with = Access::RenewalBody(*h.client, "KEY-0000", "nonce-1", "tok.en");
       const std::string without = Access::RenewalBody(*h.client, "KEY-0000", "nonce-1", "");
       Check(with == "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
-                    "\"hwid\":\"hwid-test\",\"nonce\":\"nonce-1\",\"sessionToken\":\"tok.en\"}",
+                    "\"hwid\":\"hwid-test\",\"nonce\":\"nonce-1\",\"sessionToken\":\"tok.en\"" + kHwidReport + "}",
             "renewal body with a session token (got " + with + ")");
       Check(without == "{\"appId\":\"app-test\",\"appSecret\":\"secret-test\",\"licenseKey\":\"KEY-0000\","
-                       "\"hwid\":\"hwid-test\",\"nonce\":\"nonce-1\"}",
+                       "\"hwid\":\"hwid-test\",\"nonce\":\"nonce-1\"" + kHwidReport + "}",
             "renewal body without a session token has no sessionToken key (got " + without + ")");
     }
   }

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **A slow start no longer gives a computer a second HWID.** When the OS machine id could not be read in the constructor (on macOS `ioreg` did not answer in time, for example at logon; on Linux the file was not there yet), the SDK fell back to the legacy fingerprint at once, and the license server saw a second device: a license with one seat answered `hwid_mismatch`, and one with free seats lost a seat. The client now decides nothing in the constructor in that case. The first call that needs the HWID (`Login()`, `ValidateLicense()`, `GetHwid()`, `GetHwidSource()`, `CreateActivationRequest()`, `VerifyLicenseFile()`, `LoginFromFile()`, `ActivateOffline()`, `SelfBan()`) reads the machine id once more (on macOS one run of `ioreg` with 5 s) and uses it when that read works. Only when it fails too does the SDK fall back, and the warning on stderr is written then, not in the constructor. A client whose first read works behaves as before, and a HWID never changes during the life of a client, also when several threads need it at once.
+- The legacy fingerprint itself is unchanged: a machine that was on it stays on the same HWID.
+
+### Added
+
+- **The SDK reports where the HWID came from.** `Login()`, `ValidateLicense()`, a renewal and `ActivateOffline()` send `hwidSource` (`machine-id`, `legacy`, `override`) and, with it, `hwidRead` (`first`, `retry`, `late`: which read gave the machine id) or `hwidFallbackReason` and `hwidFallbackAddress` (why the SDK fell back, as one word of a fixed list, and whether the fingerprint has a network address). The values are fixed words: no text, path or address. AuthForge records them in the app's auth log, the dashboard marks a device that is on a fallback ID, and nothing is decided from them. A check-in and `SelfBan()` do not send them, and an older AuthForge backend ignores the fields.
+- The shared vectors cover it: `hwid_vectors.json` is version 3 with a `report` section, a check-in in `session_scenario_vectors.json` must not carry the report, and the request of `self_serve_activation_vectors.json` carries `hwidSource`.
+
+### Compatibility
+
+- No public signature changed. `GetHwid()` and `GetHwidSource()` still return a reference that stays valid and unchanged for the life of the client; the first call on a client whose machine id could not be read in the constructor now does the second read, which on macOS can take up to 5 s. The fallback warning on stderr is written at that first use, no longer in the constructor.
+- **ABI change**: `AuthForgeClient` has new private members, so rebuild everything that includes `authforge_sdk.h` together with the SDK sources, as for any release of this source-distributed SDK.
+
 ## 3.2.0
 
 ### Added

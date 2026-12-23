@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "prefix": "authforge-hwid-v2|",
   "hwid": [
     {
@@ -168,5 +168,381 @@
       "output": "",
       "expect": null
     }
-  ]
+  ],
+  "report": {
+    "fields": [
+      "hwidSource",
+      "hwidRead",
+      "hwidFallbackReason",
+      "hwidFallbackAddress"
+    ],
+    "paths": [
+      "/auth/validate",
+      "/auth/renew",
+      "/auth/offline/activate"
+    ],
+    "sources": [
+      "machine-id",
+      "legacy",
+      "override"
+    ],
+    "reads": [
+      "first",
+      "retry",
+      "late"
+    ],
+    "fallbackReasons": [
+      "no-source",
+      "no-file",
+      "bad-file",
+      "not-started",
+      "timeout",
+      "failed",
+      "no-id",
+      "registry",
+      "error"
+    ],
+    "fallbackAddresses": [
+      "found",
+      "none"
+    ],
+    "cases": [
+      {
+        "name": "override_reads_nothing",
+        "override": true,
+        "construction": null,
+        "late": null,
+        "address": null,
+        "expect": {
+          "source": "override",
+          "warnings": 0
+        },
+        "fields": {
+          "hwidSource": "override"
+        }
+      },
+      {
+        "name": "first_read",
+        "override": false,
+        "construction": {
+          "result": "id",
+          "attempt": 1
+        },
+        "late": null,
+        "address": null,
+        "expect": {
+          "source": "machine-id",
+          "read": "first",
+          "warnings": 0
+        },
+        "fields": {
+          "hwidSource": "machine-id",
+          "hwidRead": "first"
+        }
+      },
+      {
+        "name": "retry_at_construction",
+        "override": false,
+        "construction": {
+          "result": "id",
+          "attempt": 2
+        },
+        "late": null,
+        "address": null,
+        "expect": {
+          "source": "machine-id",
+          "read": "retry",
+          "warnings": 0
+        },
+        "fields": {
+          "hwidSource": "machine-id",
+          "hwidRead": "retry"
+        }
+      },
+      {
+        "name": "late_read_after_timeout",
+        "override": false,
+        "construction": {
+          "result": "timeout"
+        },
+        "late": {
+          "result": "id",
+          "attempt": 1
+        },
+        "address": null,
+        "expect": {
+          "source": "machine-id",
+          "read": "late",
+          "warnings": 0
+        },
+        "fields": {
+          "hwidSource": "machine-id",
+          "hwidRead": "late"
+        }
+      },
+      {
+        "name": "late_read_after_missing_file",
+        "override": false,
+        "construction": {
+          "result": "no-file"
+        },
+        "late": {
+          "result": "id",
+          "attempt": 1
+        },
+        "address": null,
+        "expect": {
+          "source": "machine-id",
+          "read": "late",
+          "warnings": 0
+        },
+        "fields": {
+          "hwidSource": "machine-id",
+          "hwidRead": "late"
+        }
+      },
+      {
+        "name": "fallback_reports_the_late_reason",
+        "override": false,
+        "construction": {
+          "result": "timeout"
+        },
+        "late": {
+          "result": "failed"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "failed",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "failed",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_without_a_network_address",
+        "override": false,
+        "construction": {
+          "result": "no-file"
+        },
+        "late": {
+          "result": "no-file"
+        },
+        "address": "none",
+        "expect": {
+          "source": "legacy",
+          "reason": "no-file",
+          "address": "none",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "no-file",
+          "hwidFallbackAddress": "none"
+        }
+      },
+      {
+        "name": "fallback_no_source",
+        "override": false,
+        "construction": {
+          "result": "no-source"
+        },
+        "late": {
+          "result": "no-source"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "no-source",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "no-source",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_no_file",
+        "override": false,
+        "construction": {
+          "result": "no-file"
+        },
+        "late": {
+          "result": "no-file"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "no-file",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "no-file",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_bad_file",
+        "override": false,
+        "construction": {
+          "result": "bad-file"
+        },
+        "late": {
+          "result": "bad-file"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "bad-file",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "bad-file",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_not_started",
+        "override": false,
+        "construction": {
+          "result": "not-started"
+        },
+        "late": {
+          "result": "not-started"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "not-started",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "not-started",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_timeout",
+        "override": false,
+        "construction": {
+          "result": "timeout"
+        },
+        "late": {
+          "result": "timeout"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "timeout",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "timeout",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_failed",
+        "override": false,
+        "construction": {
+          "result": "failed"
+        },
+        "late": {
+          "result": "failed"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "failed",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "failed",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_no_id",
+        "override": false,
+        "construction": {
+          "result": "no-id"
+        },
+        "late": {
+          "result": "no-id"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "no-id",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "no-id",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_registry",
+        "override": false,
+        "construction": {
+          "result": "registry"
+        },
+        "late": {
+          "result": "registry"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "registry",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "registry",
+          "hwidFallbackAddress": "found"
+        }
+      },
+      {
+        "name": "fallback_error",
+        "override": false,
+        "construction": {
+          "result": "error"
+        },
+        "late": {
+          "result": "error"
+        },
+        "address": "found",
+        "expect": {
+          "source": "legacy",
+          "reason": "error",
+          "address": "found",
+          "warnings": 1
+        },
+        "fields": {
+          "hwidSource": "legacy",
+          "hwidFallbackReason": "error",
+          "hwidFallbackAddress": "found"
+        }
+      }
+    ]
+  }
 }
