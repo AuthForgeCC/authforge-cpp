@@ -35,6 +35,14 @@ namespace authforge {
 // Befriended by AuthForgeClient (see authforge_sdk.h). tests/heartbeat_test.cpp
 // defines its own copy; the two are never linked into the same executable.
 struct HeartbeatTestAccess {
+  // This test needs clients with an HWID of their own. A machine without a
+  // usable device ID (a container without a network and without
+  // /etc/machine-id) would give them none (hwid_override_required), so the
+  // fallback fingerprint gets a network address here. A machine whose OS
+  // machine id can be read never uses it.
+  static void GiveFallbackAnAddress() {
+    AuthForgeClient::HwidHooks().macAddress = []() { return std::string("0242ac110002"); };
+  }
   using Response = AuthForgeClient::HttpResponse;
   using Transport = std::function<Response(const std::string &, const std::string &, long)>;
 
@@ -2184,6 +2192,7 @@ int main() {
     std::cerr << "sodium_init failed\n";
     return 2;
   }
+  authforge::HeartbeatTestAccess::GiveFallbackAnAddress();
   const Signer signer;
 
   TestVariablesSurviveCheckIns(signer);

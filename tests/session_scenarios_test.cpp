@@ -52,6 +52,14 @@ namespace authforge {
 // Befriended by AuthForgeClient (see authforge_sdk.h). Each test executable
 // defines its own copy; they are never linked together.
 struct HeartbeatTestAccess {
+  // This test needs clients with an HWID of their own. A machine without a
+  // usable device ID (a container without a network and without
+  // /etc/machine-id) would give them none (hwid_override_required), so the
+  // fallback fingerprint gets a network address here. A machine whose OS
+  // machine id can be read never uses it.
+  static void GiveFallbackAnAddress() {
+    AuthForgeClient::HwidHooks().macAddress = []() { return std::string("0242ac110002"); };
+  }
   static void SetSleep(AuthForgeClient &client, std::function<void(std::chrono::seconds)> sleep) {
     client.sleep_ = std::move(sleep);
   }
@@ -810,6 +818,7 @@ int main(int argc, char **argv) {
     std::cerr << "usage: session_scenarios_test <session_scenario_vectors.json>\n";
     return 2;
   }
+  authforge::HeartbeatTestAccess::GiveFallbackAnAddress();
 #ifndef _WIN32
   // A peer that hangs up early must not kill the test with SIGPIPE.
   std::signal(SIGPIPE, SIG_IGN);

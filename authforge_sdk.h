@@ -35,9 +35,11 @@ namespace authforge {
 /// offline_activation_requires_perpetual, offline_activation_requires_seats,
 /// offline_activation_limit_reached) and the SDK-local signature_mismatch
 /// (also reported when a signed validate response names another HWID or
-/// license key than the ones this client sent) and
-/// offline_file_rejected. Everything else (http_error_N, network_error,
-/// timeout, no_credits, rate_limited, unknown codes, ...) is transient.
+/// license key than the ones this client sent), offline_file_rejected and
+/// hwid_override_required (this machine has no usable device ID and the
+/// client has no hwidOverride; no request is sent). Everything else
+/// (http_error_N, network_error, timeout, no_credits, rate_limited, unknown
+/// codes, ...) is transient.
 bool IsTransientErrorCode(const std::string &code);
 
 /// Error thrown by the online APIs and passed to onFailure. For server codes
@@ -52,6 +54,15 @@ bool IsTransientErrorCode(const std::string &code);
 /// AuthForge dashboard: the app's Settings, General, App secret
 /// requirement"), and code() is still "app_secret_required". Match on code(),
 /// never on what().
+///
+/// hwid_override_required is a code of the SDK itself, reported before any
+/// request: the OS machine id cannot be read on this machine and the
+/// fallback fingerprint has neither a network address nor a disk serial, so
+/// it would be the same on every machine with this processor. what() is the
+/// code, why, and what to change ("hwid_override_required: this machine has
+/// no usable device ID: ... Set hwidOverride to an identifier you control.
+/// See https://docs.authforge.cc/features/hwid-override"). Definitive: it
+/// stays until the client is given an hwidOverride.
 ///
 /// Two codes come only from a refusal the server signed with the app's key
 /// for this very request: kill_switch (you turned on the app's kill switch in
@@ -520,11 +531,15 @@ public:
   /// reached; GetLastFailure() (or onFailure) says why. Throws
   /// std::invalid_argument for an empty key. A client without an app secret
   /// sends the request without one; an app that requires its app secret
-  /// answers it app_secret_required (definitive, never retried).
+  /// answers it app_secret_required (definitive, never retried). On a machine
+  /// without a usable device ID (GetHwidSource() is "unavailable") no request
+  /// is sent and the failure's code is hwid_override_required.
   bool Login(const std::string &licenseKey);
   /// Same cryptographic validation as Login without persisting session state or starting heartbeats.
   /// For an app that requires the app secret this client does not have,
-  /// errorCode is exactly "app_secret_required".
+  /// errorCode is exactly "app_secret_required". On a machine without a
+  /// usable device ID no request is sent and errorCode is
+  /// "hwid_override_required".
   ValidateLicenseResult ValidateLicense(const std::string &licenseKey);
   /// Reports this device (and, when blacklistIp is true, the caller's IP
   /// address) to AuthForge, revoking the current session's license when
@@ -537,7 +552,9 @@ public:
   /// (app_secret_required when the app requires the app secret and the client
   /// has none), and std::invalid_argument before any request:
   /// "offline_session" on an offline session without a key or token, or
-  /// "missing_license_key". Never calls onFailure and never exits.
+  /// "missing_license_key". On a machine without a usable device ID it
+  /// throws AuthForgeError hwid_override_required and sends nothing. Never
+  /// calls onFailure and never exits.
   bool SelfBan(const std::string &licenseKey = "",
                const std::string &sessionToken = "",
                bool revokeLicense = true,
@@ -596,6 +613,9 @@ public:
   /// the SDK falls back to the legacy fingerprint; on macOS that read can
   /// take up to 5 s. From then on the HWID is fixed for the life of the
   /// client, and the reference stays valid and unchanged for as long.
+  ///
+  /// Empty on a machine without a usable device ID (GetHwidSource() is
+  /// "unavailable").
   const std::string &GetHwid() const noexcept { return SettledHwid(); }
 
   /// Where GetHwid() comes from: "machine-id" (the OS machine id: macOS
@@ -605,6 +625,13 @@ public:
   /// HWID; the reason is then written to stderr) or "override"
   /// (hwidOverride). Like GetHwid(), the first call may read the machine id
   /// once more.
+  ///
+  /// "unavailable" means that this machine has no usable device ID: the
+  /// machine id cannot be read, and the fallback fingerprint has neither a
+  /// network address nor a disk serial, so it would be the same on every
+  /// machine with this processor. GetHwid() is then empty, one line on
+  /// stderr says why, and every call that needs the HWID fails with
+  /// hwid_override_required without sending a request: pass hwidOverride.
   const std::string &GetHwidSource() const noexcept {
     SettledHwid();
     return hwidSource_;
@@ -612,7 +639,9 @@ public:
 
   /// Build an activation request (`.authforge-request`) for this machine.
   /// No network, no session, no app secret. machineName is omitted unless
-  /// options.includeMachineName is true.
+  /// options.includeMachineName is true. Throws AuthForgeError
+  /// hwid_override_required on a machine without a usable device ID: there
+  /// is no HWID to put in the request.
   std::string CreateActivationRequest(const ActivationRequestOptions &options = ActivationRequestOptions()) const;
 
   /// Authorize from a cloud-minted offline license file (`.authforge`) with
@@ -626,11 +655,16 @@ public:
   ///
   /// Failures are reported through onFailure("offline_login_failed", &exc)
   /// (exc.what() is the error code) and GetLastFailure(), and return false;
-  /// this never exits, even with SetExitOnFailure(true).
+  /// this never exits, even with SetExitOnFailure(true). On a machine
+  /// without a usable device ID a file for any device logs in as on every
+  /// machine, and a file bound to devices fails with an AuthForgeError whose
+  /// code is hwid_override_required.
   bool LoginFromFile(const std::string &pathOrText);
 
   /// Verify a `.authforge` file (filesystem path or armored text) with this
   /// client's app id, public key(s) and HWID, without touching session state.
+  /// On a machine without a usable device ID a file bound to devices is
+  /// hwid_mismatch.
   VerifyLicenseFileResult VerifyLicenseFile(const std::string &pathOrText, long long nowEpochMs = 0) const;
 
   /// Details of the offline file the client authenticated with, if any.
@@ -868,8 +902,10 @@ private:
   /// ReadOsMachineId, or the stand-in a test installed (HwidHooks).
   static MachineIdRead ReadMachineId(bool late);
   /// Test seams, empty outside the tests (tests/hwid_vectors_test.cpp sets
-  /// them before it creates a client and clears them after): a stand-in for
-  /// the read of the OS machine id, and for the network address and the
+  /// them before it creates a client and clears them after; the tests that
+  /// need a session give the fallback fingerprint a network address, so
+  /// that they also run on a machine without a usable device ID): a stand-in
+  /// for the read of the OS machine id, and for the network address and the
   /// disk serial of the legacy fingerprint.
   struct HwidTestHooks {
     std::function<MachineIdRead(bool late)> readMachineId;
@@ -879,9 +915,13 @@ private:
   static HwidTestHooks &HwidHooks() noexcept;
   /// Decides the HWID of a client whose machine id could not be read in the
   /// constructor: reads it once more and, only when that fails too, falls
-  /// back to the legacy fingerprint and writes the warning. Runs once, under
-  /// hwidLock_; afterwards hwid_ and what is reported with it never change.
-  /// Throws only when memory runs out; nothing is decided then.
+  /// back to the legacy fingerprint and writes the warning. A fingerprint
+  /// that has neither a network address nor a disk input (IsUsableFallback)
+  /// is not used: the client then has no HWID (hwid_ stays empty, the source
+  /// is "unavailable", hwidUnusable_ says why) and one line on stderr says
+  /// to set hwidOverride. Runs once, under hwidLock_; afterwards hwid_ and
+  /// what is reported with it never change. Throws only when memory runs
+  /// out; nothing is decided then.
   void SettleHwid() const;
   /// hwid_, settled first.
   const std::string &SettledHwid() const {
@@ -890,6 +930,14 @@ private:
     }
     return hwid_;
   }
+  /// The HWID for a request, an activation request or the check of a signed
+  /// answer. Throws HwidOverrideRequired() on a machine without a usable
+  /// device ID, so that no request is built with an HWID other machines
+  /// share.
+  const std::string &RequireHwid() const;
+  /// The error of a client without a usable device ID: the code
+  /// hwid_override_required with why and what to change.
+  AuthForgeError HwidOverrideRequired() const;
   /// The request members that say where the HWID came from: hwidSource, and
   /// with it hwidRead ("machine-id") or hwidFallbackReason and
   /// hwidFallbackAddress ("legacy"). Fixed words only (HwidReportWords);
@@ -912,11 +960,32 @@ private:
   static std::optional<std::string> ParseRegQueryMachineGuid(const std::string &output);
 
   // Legacy (pre-2.0) fingerprint: sha256 of MAC, CPU and disk serial. Kept
-  // byte-for-byte unchanged; only used as the HWID v2 fallback when no OS
-  // machine id is available. `address`, when given, receives "found" or
-  // "none": whether the fingerprint has a network address (not the
-  // "mac-unavailable" constant and not all zeros).
-  std::string ComputeLegacyFingerprint(std::string *address = nullptr) const;
+  // byte-for-byte unchanged on Windows and Linux; on macOS the disk input is
+  // the data volume's UUID since 3.3.0 (MacosDiskInput). Only used as the
+  // HWID v2 fallback when no OS machine id is available, and not at all
+  // when it has neither a network address nor a disk input.
+  struct LegacyInputs {
+    std::string mac;
+    std::string cpu;
+    std::string disk;
+  };
+  /// The three inputs of this machine (or the stand-ins a test installed).
+  LegacyInputs ReadLegacyInputs() const;
+  /// sha256 hex of "mac:<mac>|cpu:<cpu>|disk:<disk>".
+  static std::string LegacyFingerprint(const LegacyInputs &inputs);
+  /// No network address in the fingerprint: none was found
+  /// ("mac-unavailable"), or it is all zeros (a loopback interface).
+  static bool IsMissingMacAddress(const std::string &mac);
+  /// No disk input in the fingerprint: the command printed nothing
+  /// ("empty"), could not be run ("unavailable"), or there is none on this
+  /// platform ("disk-unavailable").
+  static bool IsMissingDiskInput(const std::string &disk);
+  /// False when the fingerprint has neither a network address nor a disk
+  /// input. Only the processor is left of it then, so it is the same on
+  /// every machine with that processor (every container of one host, for
+  /// example) and cannot hold a seat. Pinned by hwid_vectors.json,
+  /// "unusable".
+  static bool IsUsableFallback(const std::string &mac, const std::string &disk);
   std::string SafeMacAddress() const;
   std::string SafeCpuInfo() const;
   std::string SafeDiskSerial() const;
@@ -934,6 +1003,25 @@ private:
   /// output, and "empty" when nothing is left. Kept byte for byte so legacy
   /// HWIDs do not change.
   static std::string LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero);
+  /// The disk input on macOS, from the text that
+  /// `/usr/sbin/system_profiler SPStorageDataType` prints: the volume UUID
+  /// of the data volume, in lower case. The report is split at line feeds
+  /// and each line trimmed of ASCII white space; the UUID is the first
+  /// UUID-shaped token (8-4-4-4-12 hex digits) in the lines after the first
+  /// line that ends with ": /System/Volumes/Data", up to the next empty
+  /// line. Without such a line, or without a token there, the same with the
+  /// first line that ends with ": /"; otherwise "empty". Only values are
+  /// read, never labels, which follow the system language. Until 3.2.0 the
+  /// input was the first 256 characters of the report, which hold the free
+  /// space of the first volume in bytes, so the fingerprint was new on
+  /// nearly every start. Pinned by hwid_vectors.json, "macosDiskInput".
+  static std::string MacosDiskInput(const std::string &report);
+  /// The disk input on macOS from one run of `program` (system_profiler):
+  /// run as RunLegacyCommand runs it, and "unavailable" in the same cases
+  /// (it did not start, ran past the deadline, or exited non-zero with no
+  /// output); otherwise MacosDiskInput of everything it printed.
+  static std::string RunMacosStorageReport(const std::string &program, const std::vector<std::string> &args,
+                                           std::chrono::milliseconds limit = std::chrono::seconds(10));
 
   static bool ExtractJsonValue(const std::string &json, const std::string &key, JsonValue &outValue);
   static std::optional<std::string> ExtractJsonString(const std::string &json, const std::string &key);
@@ -1026,8 +1114,11 @@ private:
   // read there; never changed after hwidSettled_ is true, so GetHwid() can
   // hand out a reference.
   mutable std::string hwid_;
-  // "machine-id", "legacy" or "override".
+  // "machine-id", "legacy" or "override"; "unavailable" on a machine without
+  // a usable device ID.
   mutable std::string hwidSource_;
+  // Not empty on a machine without a usable device ID: why, for the error.
+  mutable std::string hwidUnusable_;
   // With "machine-id": "first", "retry" or "late".
   mutable std::string hwidRead_;
   // With "legacy": a word of the fallbackReasons list, and "found" or "none".

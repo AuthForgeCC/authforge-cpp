@@ -5,6 +5,9 @@
 // ioreg output. The "report" section and the tests after it cover a client
 // whose machine id cannot be read in the constructor: the read at the first
 // use of the HWID, the fallback, and what a request says about its HWID.
+// "macosDiskInput" pins the disk input of the legacy fingerprint on macOS,
+// and "unusable" the machines that have no usable device ID
+// (hwid_override_required).
 // Built with -DAUTHFORGE_BUILD_TESTS=ON and run through ctest.
 //
 // The SDK keeps its JSON reader private; including the implementation file
@@ -13,6 +16,7 @@
 #include "../authforge_offline.cpp"
 
 #include <openssl/sha.h>
+#include <sodium.h>
 
 #include <algorithm>
 #include <array>
@@ -20,6 +24,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -93,6 +98,15 @@ struct HwidTestAccess {
   static std::string LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero) {
     return AuthForgeClient::LegacyCommandOutput(raw, started, exitedZero);
   }
+  static std::string MacosDiskInput(const std::string &report) { return AuthForgeClient::MacosDiskInput(report); }
+  static std::string RunMacosStorageReport(const std::string &program, const std::vector<std::string> &args,
+                                           std::chrono::milliseconds limit) {
+    return AuthForgeClient::RunMacosStorageReport(program, args, limit);
+  }
+  static bool IsUsableFallback(const std::string &mac, const std::string &disk) {
+    return AuthForgeClient::IsUsableFallback(mac, disk);
+  }
+  static bool IsMissingDiskInput(const std::string &disk) { return AuthForgeClient::IsMissingDiskInput(disk); }
 };
 
 } // namespace authforge
@@ -331,12 +345,12 @@ MachineIdRead NoId(const std::string &code) {
 }
 
 // A pretend machine: what the read in the constructor gives, what the read
-// at the first use gives, and the network address of its legacy fingerprint
-// (its disk serial is kFakeDisk). Counts the reads. The hooks are cleared
-// when it goes.
+// at the first use gives, and the network address and the disk input of its
+// legacy fingerprint. Counts the reads. The hooks are cleared when it goes.
 class FakeMachine {
 public:
-  FakeMachine(MachineIdRead construction, MachineIdRead late, std::string mac = kFakeMac)
+  FakeMachine(MachineIdRead construction, MachineIdRead late, std::string mac = kFakeMac,
+              std::string disk = kFakeDisk)
       : mac_(std::move(mac)) {
     auto early = early_;
     auto lateCalls = late_;
@@ -354,7 +368,7 @@ public:
     });
     const std::string macCopy = mac_;
     HwidTestAccess::SetMacAddress([macCopy]() { return macCopy; });
-    HwidTestAccess::SetDiskSerial([]() { return std::string(kFakeDisk); });
+    HwidTestAccess::SetDiskSerial([disk]() { return disk; });
   }
   ~FakeMachine() { HwidTestAccess::ClearHooks(); }
   FakeMachine(const FakeMachine &) = delete;
@@ -408,6 +422,22 @@ const JsonNode &Need(const JsonNode &node, const std::string &key) {
     throw std::runtime_error("vectors: missing " + key);
   }
   return *found;
+}
+
+// The code of the AuthForgeError that `call` throws; a word in brackets when it
+// throws something else or nothing.
+std::string ThrownCode(const std::function<void()> &call, std::string *what = nullptr) {
+  try {
+    call();
+  } catch (const authforge::AuthForgeError &error) {
+    if (what != nullptr) {
+      *what = error.what();
+    }
+    return error.isFatal() ? error.code() : "(transient) " + error.code();
+  } catch (const std::exception &exc) {
+    return std::string("(another exception) ") + exc.what();
+  }
+  return "(nothing thrown)";
 }
 
 // One read of a case: {"result":"id","attempt":n} or {"result":"<reason word>"}.
@@ -696,15 +726,21 @@ void TestFallback() {
   HwidTestAccess::SetDiskSerial(nullptr);
   const auto real = ReportClient();
   const std::string realHwid = real->GetHwid();
-#if !defined(__APPLE__)
-  // Not on macOS: the disk input there is the start of a profiler's report,
-  // and this check would need it to read the same twice in a row.
-  Check(realHwid == LegacyHwid(*real, HwidTestAccess::RealMacAddress(*real), HwidTestAccess::RealDiskSerial(*real)),
-        "fallback: with the machine's own inputs the HWID is 3.2.0's");
-#endif
-  Check(realHwid.size() == 64 && real->GetHwidSource() == "legacy", "fallback: a legacy HWID from the machine's own inputs");
   const std::string realMac = HwidTestAccess::RealMacAddress(*real);
+  const std::string realDisk = HwidTestAccess::RealDiskSerial(*real);
   const bool realNone = realMac == "mac-unavailable" || realMac.find_first_not_of('0') == std::string::npos;
+  if (realNone && (realDisk == "empty" || realDisk == "unavailable" || realDisk == "disk-unavailable")) {
+    // A container without a network, for example: no fingerprint to use.
+    Check(realHwid.empty() && real->GetHwidSource() == "unavailable",
+          "fallback: without an address and a disk input of its own this machine has no HWID (got " + realHwid + ")");
+    std::cout << "this machine has no usable fallback fingerprint (mac " << realMac << ", disk " << realDisk << ")\n";
+    return;
+  }
+  // The inputs are read a second time here, so this also holds the disk
+  // input to reading the same twice in a row (on macOS, where it used to
+  // hold the free space, it now does).
+  Check(realHwid == LegacyHwid(*real, realMac, realDisk), "fallback: the HWID is the fingerprint of the machine's own inputs");
+  Check(realHwid.size() == 64 && real->GetHwidSource() == "legacy", "fallback: a legacy HWID from the machine's own inputs");
   Check(HwidTestAccess::HwidReport(*real).back() ==
             std::pair<std::string, std::string>{"hwidFallbackAddress", realNone ? "none" : "found"},
         "fallback: hwidFallbackAddress follows the machine's own address");
@@ -812,6 +848,16 @@ void TestLiveRead() {
   CerrCapture stderrText;
   const auto client = ReportClient();
   Check(stderrText.Text().empty(), "live: nothing is written in the constructor");
+  if (client->GetHwidSource() == "unavailable") {
+    // No machine id, no network address and no disk input (a container
+    // without a network): this machine has no HWID.
+    Check(!first.id.has_value() && client->GetHwid().empty(), "live: no machine id and no HWID");
+    Check(ThrownCode([&]() { HwidTestAccess::HwidReport(*client); }) == "hwid_override_required", "live: no report");
+    Check(stderrText.Warnings() == 0 && stderrText.Text().find("AuthForge: this machine has no usable device ID (") == 0,
+          "live: the line that says to set hwidOverride (got " + stderrText.Text() + ")");
+    std::cout << "HWID report on this machine: none (no usable device ID)\n";
+    return;
+  }
   const Fields report = HwidTestAccess::HwidReport(*client);
   if (first.id.has_value()) {
     Check(first.reason.empty() && first.code.empty(), "live: a read that worked has no reason");
@@ -828,6 +874,370 @@ void TestLiveRead() {
     Check(stderrText.Warnings() == 1, "live: one warning at the first use (got " + stderrText.Text() + ")");
   }
   std::cout << "HWID report on this machine: " << ShowFields(report) << "\n";
+}
+
+// ---------------------------------------------------------------------------
+// The disk input of the legacy fingerprint on macOS, and a machine without a
+// usable device ID
+// ---------------------------------------------------------------------------
+
+// hwid_vectors.json, "macosDiskInput": every report gives the expected disk
+// input, through the pure function and through the process runner a Mac
+// uses, on every OS.
+std::size_t TestMacosDiskInput(const JsonNode &root, const std::string &helper) {
+  const JsonNode &section = Need(root, "macosDiskInput");
+  Check(Strings(Need(section, "command")) == std::vector<std::string>{"/usr/sbin/system_profiler", "SPStorageDataType"},
+        "macos disk: the command of the vectors is the one the SDK runs");
+  std::size_t total = 0;
+  std::string dataVolume;
+  std::string otherFreeSpace;
+  for (const JsonNode &c : Need(section, "cases").array) {
+    const std::string name = Str(c.Get("name"));
+    const std::string report = Str(c.Get("report"));
+    const std::string want = Str(c.Get("expected"));
+    const std::string got = HwidTestAccess::MacosDiskInput(report);
+    Check(got == want, "macos disk/" + name + ": got \"" + got + "\", want \"" + want + "\"");
+    const std::string ran = HwidTestAccess::RunMacosStorageReport(helper, {report.empty() ? std::string("-") : Hex(report)},
+                                                                  std::chrono::seconds(10));
+    Check(ran == want, "macos disk/" + name + ": through the process runner got \"" + ran + "\", want \"" + want + "\"");
+    if (name == "data_volume") {
+      dataVolume = report;
+    } else if (name == "data_volume_other_free_space") {
+      otherFreeSpace = report;
+    }
+    ++total;
+  }
+  Check(!dataVolume.empty() && !otherFreeSpace.empty(), "macos disk: the two reports that differ in free space are there");
+
+  // The command's failures are what they were: "unavailable" when it is not
+  // there, runs past its deadline or fails without output; "empty" when it
+  // prints nothing; and what it printed counts when it exits non-zero.
+  Check(HwidTestAccess::RunMacosStorageReport(helper + "-missing", {}, std::chrono::seconds(10)) == "unavailable",
+        "macos disk: a missing program is unavailable");
+  Check(HwidTestAccess::RunMacosStorageReport(helper, {"-", "3"}, std::chrono::seconds(10)) == "unavailable",
+        "macos disk: no output and a non-zero status is unavailable");
+  Check(HwidTestAccess::RunMacosStorageReport(helper, {"-", "0"}, std::chrono::seconds(10)) == "empty",
+        "macos disk: no output is empty");
+  Check(HwidTestAccess::RunMacosStorageReport(helper, {Hex(dataVolume), "3"}, std::chrono::seconds(10)) ==
+            "7b1d9c2e-3f4a-4b5c-8d6e-9f0a1b2c3d4e",
+        "macos disk: a report with a non-zero status is read");
+  const auto started = std::chrono::steady_clock::now();
+  const std::string slow =
+      HwidTestAccess::RunMacosStorageReport(helper, {Hex(dataVolume), "0", "1", "8"}, std::chrono::seconds(1));
+  Check(slow == "unavailable", "macos disk: past the deadline is unavailable (got \"" + slow + "\")");
+  Check(std::chrono::steady_clock::now() - started < std::chrono::seconds(5), "macos disk: the deadline stops the program");
+
+  // Windows and Linux are untouched: their runner still gives the first 256
+  // characters of the compacted output, as 2.0.1's did, whatever the output
+  // is. (That value of a storage report holds the free space, which is why
+  // macOS no longer uses it.)
+  for (const std::string *report : {&dataVolume, &otherFreeSpace}) {
+    const std::string cut = OldJoinAndCompactWhitespace(*report).substr(0, 256);
+    const std::string now = HwidTestAccess::RunLegacyCommand(helper, {Hex(*report)}, std::chrono::seconds(10));
+    Check(now == cut && cut.size() == 256 && cut.find("Free: ") != std::string::npos,
+          "legacy runner: the first 256 characters of the compacted output (got \"" + now + "\")");
+    Check(now == OldRunCommand("\"" + helper + "\" " + Hex(*report)), "legacy runner: as 2.0.1 read the same output");
+  }
+  Check(HwidTestAccess::RunLegacyCommand(helper, {Hex(dataVolume)}, std::chrono::seconds(10)) !=
+            HwidTestAccess::RunLegacyCommand(helper, {Hex(otherFreeSpace)}, std::chrono::seconds(10)),
+        "legacy runner: the old value of a storage report changes with the free space");
+#if defined(_WIN32) || defined(__linux__)
+  {
+    // The machine's own disk input is the one 2.0.1's command line gave.
+    HwidTestAccess::ClearHooks();
+    const auto client = ReportClient("unused");
+#if defined(_WIN32)
+    const std::string before = OldRunCommand("wmic diskdrive get serialnumber");
+#else
+    const std::string before = OldRunCommand("lsblk -ndo SERIAL");
+#endif
+    const std::string now = HwidTestAccess::RealDiskSerial(*client);
+    Check(now == before, "disk input: this machine's is 2.0.1's (got \"" + now + "\", 2.0.1 got \"" + before + "\")");
+  }
+#endif
+#if defined(__APPLE__)
+  {
+    // This Mac's own disk input: the same on two runs of the profiler, and a
+    // volume UUID (or one of the two words for a report without one).
+    HwidTestAccess::ClearHooks();
+    const auto client = ReportClient("unused");
+    const std::string first = HwidTestAccess::RealDiskSerial(*client);
+    const std::string second = HwidTestAccess::RealDiskSerial(*client);
+    Check(first == second, "disk input: this Mac's reads the same twice (got \"" + first + "\" and \"" + second + "\")");
+    const bool isUuid = HwidTestAccess::MacosDiskInput("Mount Point: /\nVolume UUID: " + first + "\n") == first;
+    Check(isUuid || first == "empty" || first == "unavailable", "disk input: this Mac's is a volume UUID (got \"" + first + "\")");
+    std::cout << "macOS disk input on this machine: " << first << "\n";
+  }
+#endif
+  return total;
+}
+
+// Signs offline license files for kReportAppId with a key of its own.
+class FileSigner {
+public:
+  FileSigner() {
+    const std::array<unsigned char, crypto_sign_SEEDBYTES> seed{5};
+    crypto_sign_seed_keypair(publicKey_.data(), secretKey_.data(), seed.data());
+  }
+  std::string PublicKey() const { return Base64(publicKey_.data(), publicKey_.size()); }
+  // A file without an end, for the devices of `hwidPolicy` (a JSON object).
+  std::string File(const std::string &hwidPolicy) const {
+    const std::string payload =
+        std::string("{\"v\":1,\"typ\":\"authforge-license\",\"appId\":\"") + kReportAppId +
+        "\",\"licenseKey\":\"KEY-0000\",\"jti\":\"00000000-0000-4000-8000-000000000205\",\"kid\":\"kid-test-0001\","
+        "\"issuedAt\":\"2026-09-11T11:00:00.000Z\",\"expiresAt\":null,\"hwid\":" +
+        hwidPolicy + "}";
+    const std::string encoded = Base64(reinterpret_cast<const unsigned char *>(payload.data()), payload.size());
+    std::array<unsigned char, crypto_sign_BYTES> signature{};
+    crypto_sign_detached(signature.data(), nullptr, reinterpret_cast<const unsigned char *>(encoded.data()),
+                         encoded.size(), secretKey_.data());
+    return std::string("-----BEGIN AUTHFORGE LICENSE-----\nVersion: 1\nApp-Id: ") + kReportAppId +
+           "\nLicense: KEY-0000\nKey-Id: kid-test-0001\nExpires-At: never\n\n" + encoded +
+           "\n-----END AUTHFORGE LICENSE-----\n-----BEGIN AUTHFORGE SIGNATURE-----\n" +
+           Base64(signature.data(), signature.size()) + "\n-----END AUTHFORGE SIGNATURE-----\n";
+  }
+
+private:
+  static std::string Base64(const unsigned char *data, std::size_t size) {
+    std::string out(sodium_base64_encoded_len(size, sodium_base64_VARIANT_ORIGINAL), '\0');
+    sodium_bin2base64(out.data(), out.size(), data, size, sodium_base64_VARIANT_ORIGINAL);
+    out.resize(std::strlen(out.c_str()));
+    return out;
+  }
+  std::array<unsigned char, crypto_sign_PUBLICKEYBYTES> publicKey_{};
+  std::array<unsigned char, crypto_sign_SECRETKEYBYTES> secretKey_{};
+};
+
+const char *const kOverrideDocs = "https://docs.authforge.cc/features/hwid-override";
+
+// Why a pretend machine whose reads fail with `code` has no usable device ID,
+// as the SDK words it.
+std::string UnusableWhy(const std::string &code) {
+  return "the OS machine id could not be read (test: " + code +
+         ") and the fallback fingerprint has no network address and no disk serial, so it would be the same on every "
+         "machine with this processor";
+}
+
+// hwid_vectors.json, "unusable": the code, the source, the disk inputs that
+// count as missing, and every pair of a network address and a disk input,
+// through the rule and through a client whose machine id cannot be read.
+std::size_t TestUnusableVectors(const JsonNode &root) {
+  const JsonNode &section = Need(root, "unusable");
+  const std::string code = Str(section.Get("code"));
+  const std::string source = Str(section.Get("source"));
+  Check(code == "hwid_override_required" && source == "unavailable", "unusable: the code and the source of the vectors");
+  const std::vector<std::string> missing = Strings(Need(section, "missingDiskInputs"));
+  Check(missing == std::vector<std::string>{"empty", "unavailable", "disk-unavailable"}, "unusable: the missing disk inputs");
+  for (const std::string &disk : missing) {
+    Check(HwidTestAccess::IsMissingDiskInput(disk), "unusable: " + disk + " is a missing disk input");
+  }
+  std::size_t total = 0;
+  std::size_t unusableCases = 0;
+  for (const JsonNode &c : Need(section, "macDisk").array) {
+    const std::string name = "unusable/" + Str(c.Get("name"));
+    const std::string mac = Str(c.Get("mac"));
+    const std::string disk = Str(c.Get("disk"));
+    const JsonNode *usableNode = c.Get("usable");
+    if (usableNode == nullptr || usableNode->kind != JsonNode::Kind::Bool) {
+      throw std::runtime_error("vectors: " + name + " has no usable");
+    }
+    const bool usable = usableNode->boolValue;
+    Check(HwidTestAccess::IsUsableFallback(mac, disk) == usable, name + ": the rule");
+
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), mac, disk);
+    CerrCapture stderrText;
+    const auto client = ReportClient();
+    const auto requests = RecordRequests(*client);
+    Check(!client->Login("KEY-0000"), name + ": the login fails (refused by the test's server, or not sent)");
+    const std::optional<authforge::AuthForgeFailure> failure = client->GetLastFailure();
+    if (usable) {
+      // Byte for byte the fingerprint of 3.2.0, and the request goes out.
+      const bool noAddress = mac == "mac-unavailable" || mac.find_first_not_of('0') == std::string::npos;
+      Check(client->GetHwidSource() == "legacy", name + ": the source is legacy (got " + client->GetHwidSource() + ")");
+      Check(client->GetHwid() == LegacyHwid(*client, mac, disk), name + ": the HWID is 3.2.0's fingerprint");
+      Check(HwidTestAccess::HwidReport(*client) == Fields{{"hwidSource", "legacy"},
+                                                         {"hwidFallbackReason", "no-file"},
+                                                         {"hwidFallbackAddress", noAddress ? "none" : "found"}},
+            name + ": the report");
+      Check(requests->size() == 1 &&
+                requests->front().second.find("\"hwid\":\"" + client->GetHwid() + "\"") != std::string::npos,
+            name + ": one request, with the HWID");
+      Check(failure.has_value() && failure->code == "invalid_key", name + ": the server's answer is the failure");
+      Check(stderrText.Warnings() == 1 && stderrText.Text().find("no usable device ID") == std::string::npos,
+            name + ": the fallback warning and nothing else (got " + stderrText.Text() + ")");
+    } else {
+      ++unusableCases;
+      Check(client->GetHwidSource() == source, name + ": the source is " + source + " (got " + client->GetHwidSource() + ")");
+      Check(client->GetHwid().empty(), name + ": no HWID (got " + client->GetHwid() + ")");
+      Check(requests->empty(), name + ": no request is sent");
+      Check(failure.has_value() && failure->code == code, name + ": the failure's code is " + code);
+      Check(stderrText.Warnings() == 0 &&
+                stderrText.Text() == "AuthForge: this machine has no usable device ID (" + UnusableWhy("no-file") +
+                                         "); set hwidOverride. See " + kOverrideDocs + "\n",
+            name + ": one line on stderr (got " + stderrText.Text() + ")");
+    }
+    Check(machine.ConstructionReads() == 1 && machine.LateReads() == 1, name + ": one read each");
+    ++total;
+  }
+  Check(unusableCases == 6, "unusable: six cases of the vectors have no usable device ID");
+  return total;
+}
+
+// Every call of a client without a usable device ID: what it returns or
+// throws, and that nothing is sent.
+void TestUnusableClient() {
+  const std::string code = "hwid_override_required";
+  const FileSigner signer;
+  const std::string anyFile = signer.File("{\"mode\":\"any\"}");
+  const std::string boundFile = signer.File("{\"mode\":\"bound\",\"hwids\":[\"seat-1\"]}");
+  const auto makeClient = [&signer](std::vector<std::pair<std::string, std::string>> *failures,
+                                    const std::string &override = "") {
+    return std::make_unique<authforge::AuthForgeClient>(
+        kReportAppId, "", signer.PublicKey(), authforge::OnlineHeartbeat::Off, 900, "http://127.0.0.1:9",
+        [failures](const std::string &reason, const std::exception *exc) {
+          const auto *error = dynamic_cast<const authforge::AuthForgeError *>(exc);
+          failures->emplace_back(reason, error != nullptr ? error->code() : std::string("(not an AuthForgeError)"));
+        },
+        15, 0, override);
+  };
+  using Failures = std::vector<std::pair<std::string, std::string>>;
+
+  // The files are good ones: a client whose HWID is the bound one takes both.
+  {
+    Failures failures;
+    const auto seat = makeClient(&failures, "seat-1");
+    Check(seat->VerifyLicenseFile(anyFile).ok && seat->VerifyLicenseFile(boundFile).ok, "unusable: the test's files verify");
+    Check(seat->LoginFromFile(boundFile) && failures.empty(), "unusable: the bound file logs its device in");
+  }
+
+  FakeMachine machine(NoId("no-file"), NoId("no-file"), "mac-unavailable", "empty");
+  CerrCapture stderrText;
+  Failures failures;
+  const auto client = makeClient(&failures);
+  const auto requests = RecordRequests(*client);
+  Check(stderrText.Text().empty() && !HwidTestAccess::Settled(*client), "unusable: nothing is decided or written in the constructor");
+
+  const std::string line = "AuthForge: this machine has no usable device ID (" + UnusableWhy("no-file") +
+                           "); set hwidOverride. See " + kOverrideDocs + "\n";
+  const std::string message = code + ": this machine has no usable device ID: " + UnusableWhy("no-file") +
+                              ". Set hwidOverride to an identifier you control. See " + kOverrideDocs;
+  const std::string *reference = &client->GetHwid();
+  Check(reference->empty(), "unusable: GetHwid() is empty (got " + *reference + ")");
+  Check(stderrText.Text() == line, "unusable: one line on stderr at the first use (got " + stderrText.Text() + ")");
+  Check(client->GetHwidSource() == "unavailable", "unusable: GetHwidSource() is unavailable");
+  Check(!authforge::IsTransientErrorCode(code), "unusable: the code is definitive");
+
+  // Login(): false, the code, the callback.
+  Check(!client->Login("KEY-0000"), "unusable: Login() returns false");
+  std::optional<authforge::AuthForgeFailure> failure = client->GetLastFailure();
+  Check(failure.has_value() && failure->reason == "login_failed" && failure->code == code && failure->message == message,
+        "unusable: Login()'s failure (got " + (failure.has_value() ? failure->message : std::string("none")) + ")");
+  Check(failures == Failures{{"login_failed", code}}, "unusable: onFailure gets login_failed with the code");
+  Check(!client->IsAuthenticated(), "unusable: no session after Login()");
+
+  // ValidateLicense(): the failure with the code.
+  const authforge::ValidateLicenseResult validated = client->ValidateLicense("KEY-0000");
+  Check(!validated.valid && validated.errorCode == code && validated.errorMessage == message,
+        "unusable: ValidateLicense() (got " + validated.errorCode + ")");
+
+  // ActivateOffline(), SelfBan() and CreateActivationRequest() throw.
+  std::string what;
+  Check(ThrownCode([&]() { client->ActivateOffline("KEY-0000"); }, &what) == code && what == message,
+        "unusable: ActivateOffline() throws the code (got " + what + ")");
+  Check(ThrownCode([&]() { client->SelfBan("KEY-0000"); }) == code, "unusable: SelfBan() with a key throws the code");
+  Check(ThrownCode([&]() { client->SelfBan("", "a-session-token"); }) == code,
+        "unusable: SelfBan() with a session token throws the code");
+  Check(ThrownCode([&]() { client->CreateActivationRequest(); }) == code, "unusable: CreateActivationRequest() throws the code");
+  Check(ThrownCode([&]() { HwidTestAccess::HwidReport(*client); }) == code, "unusable: there is no report");
+
+  // Files: one for any device is good, one bound to devices is not.
+  Check(client->VerifyLicenseFile(anyFile).ok, "unusable: a file for any device verifies");
+  const authforge::VerifyLicenseFileResult bound = client->VerifyLicenseFile(boundFile);
+  Check(!bound.ok && bound.error == "hwid_mismatch", "unusable: a bound file is hwid_mismatch (got " + bound.error + ")");
+  Check(!client->LoginFromFile(boundFile), "unusable: LoginFromFile() refuses a bound file");
+  failure = client->GetLastFailure();
+  Check(failure.has_value() && failure->reason == "offline_login_failed" && failure->code == code &&
+            failure->message == message,
+        "unusable: the bound file's failure is the code");
+  Check(failures.size() == 2 && failures.back() == std::pair<std::string, std::string>{"offline_login_failed", code},
+        "unusable: onFailure gets offline_login_failed with the code");
+  Check(!client->IsAuthenticated(), "unusable: no session from a bound file");
+  Check(client->LoginFromFile(anyFile), "unusable: LoginFromFile() takes a file for any device");
+  Check(client->IsAuthenticated() && client->GetSessionKind() == authforge::SessionKind::Offline && failures.size() == 2,
+        "unusable: an offline session from that file");
+  Check(ThrownCode([&]() { client->SelfBan("KEY-0000"); }) == code, "unusable: SelfBan() still throws the code");
+
+  Check(requests->empty(), "unusable: no request was sent (got " + std::to_string(requests->size()) + ")");
+  Check(machine.ConstructionReads() == 1 && machine.LateReads() == 1, "unusable: one read each");
+  Check(stderrText.Text() == line, "unusable: the line is written once");
+  Check(&client->GetHwid() == reference && reference->empty(), "unusable: the reference from GetHwid() stays valid and empty");
+
+  // With the real transport and a closed port: a request would end as
+  // network_error after its retry. The code comes back at once.
+  {
+    Failures closedFailures;
+    const auto closed = makeClient(&closedFailures);
+    const auto started = std::chrono::steady_clock::now();
+    Check(!closed->Login("KEY-0000") && closed->GetLastFailure().has_value() && closed->GetLastFailure()->code == code,
+          "unusable: Login() against a closed port is the code, not network_error");
+    Check(closed->ValidateLicense("KEY-0000").errorCode == code, "unusable: ValidateLicense() against a closed port");
+    Check(ThrownCode([&]() { closed->ActivateOffline("KEY-0000"); }) == code, "unusable: ActivateOffline() against a closed port");
+    Check(std::chrono::steady_clock::now() - started < std::chrono::seconds(1), "unusable: no connection is tried");
+  }
+
+  // An override is all it takes.
+  {
+    Failures overrideFailures;
+    const auto overridden = makeClient(&overrideFailures, "container-17");
+    const auto sent = RecordRequests(*overridden);
+    overridden->Login("KEY-0000");
+    Check(overridden->GetHwid() == "container-17" && overridden->GetHwidSource() == "override" && sent->size() == 1 &&
+              sent->front().second.find("\"hwid\":\"container-17\"") != std::string::npos,
+          "unusable: with hwidOverride the same machine sends its request");
+    Check(machine.ConstructionReads() == 2 && machine.LateReads() == 2, "unusable: an override reads nothing");
+  }
+}
+
+// Sixteen threads at the first use on a machine without a usable device ID:
+// one late read, one line, and every thread sees no HWID.
+void TestConcurrentUnusable() {
+  FakeMachine machine(NoId("timeout"), NoId("timeout"), "000000000000", "unavailable");
+  machine.SlowLateRead(std::chrono::milliseconds(100));
+  CerrCapture stderrText;
+  const auto client = ReportClient();
+  const int count = 16;
+  std::vector<std::string> seen(count, "unset");
+  std::vector<std::string> sources(count);
+  std::atomic<bool> go{false};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < count; ++i) {
+    threads.emplace_back([&, i]() {
+      while (!go.load()) {
+        std::this_thread::yield();
+      }
+      if (i % 2 == 0) {
+        seen[i] = client->GetHwid();
+        sources[i] = client->GetHwidSource();
+      } else {
+        sources[i] = ThrownCode([&]() { client->CreateActivationRequest(); });
+        seen[i] = client->GetHwid();
+      }
+    });
+  }
+  go.store(true);
+  for (std::thread &thread : threads) {
+    thread.join();
+  }
+  Check(machine.LateReads() == 1, "concurrent unusable: one late read (got " + std::to_string(machine.LateReads()) + ")");
+  const std::string text = stderrText.Text();
+  Check(text.find("no usable device ID") != std::string::npos &&
+            text.find("no usable device ID") == text.rfind("no usable device ID") && stderrText.Warnings() == 0,
+        "concurrent unusable: one line (got " + text + ")");
+  for (int i = 0; i < count; ++i) {
+    Check(seen[i].empty(), "concurrent unusable: every thread saw no HWID");
+    Check(sources[i] == (i % 2 == 0 ? "unavailable" : "hwid_override_required"),
+          "concurrent unusable: every thread saw the same state (got " + sources[i] + ")");
+  }
 }
 
 #if defined(__APPLE__)
@@ -856,6 +1266,9 @@ int main(int argc, char **argv) {
   }
 
   try {
+    if (sodium_init() < 0) {
+      throw std::runtime_error("sodium_init failed");
+    }
     const std::string json = ReadFile(argv[1]);
     const JsonNode root = authforge::JsonReader(json).ParseDocument();
     Check(root.Get("version") != nullptr && root.Get("version")->numberValue == 3, "vectors version is 3");
@@ -900,6 +1313,14 @@ int main(int argc, char **argv) {
     TestConcurrentFirstUse();
     TestOverrideReadsNothing();
     TestLiveRead();
+    if (argc > 2) {
+      const std::size_t diskCases = TestMacosDiskInput(root, argv[2]);
+      std::cout << "checked " << diskCases << " macOS disk input cases\n";
+    }
+    const std::size_t unusableCases = TestUnusableVectors(root);
+    std::cout << "checked " << unusableCases << " network address and disk input cases\n";
+    TestUnusableClient();
+    TestConcurrentUnusable();
 
     // Any 32-byte key is accepted by the constructor; no network is used.
     const std::string appId = "hwid-live-test-app";
@@ -917,7 +1338,10 @@ int main(int argc, char **argv) {
     const auto client = makeClient("");
     const std::string first = client->GetHwid();
     const std::string second = makeClient("")->GetHwid();
-    Check(first.size() == 64, "HWID is 64 hex chars");
+    // A machine without a usable device ID (a container without a network
+    // and without /etc/machine-id) has none.
+    const bool noDeviceId = client->GetHwidSource() == "unavailable";
+    Check(noDeviceId ? first.empty() : first.size() == 64, "HWID is 64 hex chars, or empty without a usable device ID");
     Check(first == second, "HWID is stable across clients");
 
     // Reinstall safety (P1-23): a reinstalled app constructs a fresh client,
@@ -957,7 +1381,8 @@ int main(int argc, char **argv) {
       Check(source == "machine-id", "GetHwidSource() is machine-id when the OS machine id can be read");
       Check(first == HwidTestAccess::HwidFromMachineId(appId, *osMachineId), "HWID comes from the OS machine id");
     } else {
-      Check(source == "legacy" && !reason.empty(), "GetHwidSource() is legacy, with a reason, without a machine id");
+      Check((source == "legacy" || source == "unavailable") && !reason.empty(),
+            "GetHwidSource() is legacy or unavailable, with a reason, without a machine id");
     }
 #if defined(_WIN32) || defined(__APPLE__)
     // MachineGuid and IOPlatformUUID are always there.

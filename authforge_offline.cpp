@@ -753,6 +753,7 @@ VerifyLicenseFileResult AuthForgeClient::VerifyLicenseFile(const std::string &pa
     result.error = std::string("read_error: ") + exc.what();
     return result;
   }
+  // Empty on a machine without a usable device ID: a bound file is hwid_mismatch.
   return authforge::VerifyLicenseFile(text, appId_, publicKeys_, SettledHwid(), nowEpochMs);
 }
 
@@ -764,8 +765,16 @@ bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
     Fail("offline_login_failed", &exc, false);
     return false;
   }
+  // The HWID is empty on a machine without a usable device ID: a file for
+  // any device verifies as everywhere, and a file bound to devices does not.
   const VerifyLicenseFileResult result = authforge::VerifyLicenseFile(text, appId_, publicKeys_, SettledHwid(), 0);
   if (!result.ok) {
+    if (result.error == "hwid_mismatch" && !hwidUnusable_.empty()) {
+      // Not another device: no device ID at all. Say what to change.
+      const AuthForgeError exc = HwidOverrideRequired();
+      Fail("offline_login_failed", &exc, false);
+      return false;
+    }
     const std::runtime_error exc(result.error);
     Fail("offline_login_failed", &exc, false);
     return false;
@@ -925,7 +934,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
                 " error=" + (error.exists ? error.value : std::string("<missing>")));
       }
       // The kill switch answers this call with a refusal the server signed.
-      throw FailureFrom(response, RefusedRequest{licenseKey, SettledHwid(), usedNonce});
+      throw FailureFrom(response, RefusedRequest{licenseKey, RequireHwid(), usedNonce});
     }
 
     JsonValue file;
@@ -943,7 +952,7 @@ OfflineActivationResult AuthForgeClient::ActivateOffline(const std::string &lice
     // Verify before writing anything. The verifier's reason (bad_signature,
     // hwid_mismatch, wrong_app, ...) goes in the message only: the server's
     // own hwid_mismatch code means "no free seat", a different failure.
-    verified = authforge::VerifyLicenseFile(result.file, appId_, publicKeys_, SettledHwid(), 0);
+    verified = authforge::VerifyLicenseFile(result.file, appId_, publicKeys_, RequireHwid(), 0);
     if (!verified.ok) {
       throw AuthForgeError("offline_file_rejected", "offline_file_rejected: " + verified.error);
     }
@@ -1200,7 +1209,8 @@ std::string AuthForgeClient::CreateActivationRequest(const ActivationRequestOpti
     sdk = options.sdk.empty() ? kActivationRequestSdkTag : options.sdk;
   }
   const std::string licenseKey = options.licenseKey.empty() ? licenseKey_ : options.licenseKey;
-  return FormatActivationRequest(appId_, SettledHwid(), createdAt, machineName, os, sdk, licenseKey);
+  // Throws hwid_override_required on a machine without a usable device ID.
+  return FormatActivationRequest(appId_, RequireHwid(), createdAt, machineName, os, sdk, licenseKey);
 }
 
 } // namespace authforge

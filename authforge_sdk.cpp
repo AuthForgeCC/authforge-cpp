@@ -799,6 +799,11 @@ constexpr const char *kAppSecretRequiredMessage =
     "app_secret_required: this app requires its app secret and the request sent none. Give the client the app "
     "secret, or stop requiring it in the AuthForge dashboard: the app's Settings, General, App secret requirement";
 
+// hwid_override_required: the SDK's own code for a machine without a usable
+// device ID, and where its message and its line on stderr send the developer.
+constexpr const char *kHwidOverrideRequiredCode = "hwid_override_required";
+constexpr const char *kHwidOverrideDocsUrl = "https://docs.authforge.cc/features/hwid-override";
+
 // The stop flag of the background check thread this code runs on; null on
 // every other thread.
 thread_local const std::atomic<bool> *tlsHeartbeatStop = nullptr;
@@ -840,6 +845,9 @@ bool IsTransientErrorCode(const std::string &code) {
       "offline_activation_limit_reached",
       "signature_mismatch",
       "offline_file_rejected",
+      // The SDK's own: no usable device ID and no hwidOverride. It stays
+      // until the app passes one.
+      "hwid_override_required",
   };
   return kDefinitiveErrorCodes.find(code) == kDefinitiveErrorCodes.end();
 }
@@ -1259,7 +1267,7 @@ bool AuthForgeClient::SelfBan(
     std::string body = BuildJsonBody({
         {"appId", appId_},
         {"sessionToken", resolvedSessionToken},
-        {"hwid", SettledHwid()},
+        {"hwid", RequireHwid()},
     });
     response = PostJson("/auth/selfban", appendFlags(body, revokeLicense, blacklistHwid, blacklistIp));
   } else {
@@ -1658,7 +1666,7 @@ void AuthForgeClient::ServerHeartbeat(std::uint64_t generation) {
       {"appId", appId_},
       {"sessionToken", sessionToken},
       {"nonce", nonce},
-      {"hwid", SettledHwid()},
+      {"hwid", RequireHwid()},
   });
   std::string usedNonce = nonce;
   const std::string response = PostJson("/auth/heartbeat", body, &usedNonce);
@@ -1735,7 +1743,9 @@ std::string AuthForgeClient::BuildLicenseKeyBody(const std::string &licenseKey, 
     fields.emplace_back("appSecret", appSecret_);
   }
   fields.emplace_back("licenseKey", licenseKey);
-  fields.emplace_back("hwid", SettledHwid());
+  // Throws hwid_override_required on a machine without a usable device ID:
+  // every request with a license key is built here, so none is sent.
+  fields.emplace_back("hwid", RequireHwid());
   fields.emplace_back("nonce", nonce);
   return BuildJsonBody(fields);
 }
@@ -1805,7 +1815,7 @@ void AuthForgeClient::ApplySignedResponse(
     // A refusal the server signed is bound to this request: this device, the
     // license key the request named (for a check-in, the session's) and the
     // nonce of the attempt that was answered.
-    throw FailureFrom(responseJson, RefusedRequest{licenseKey, SettledHwid(), expectedNonce});
+    throw FailureFrom(responseJson, RefusedRequest{licenseKey, RequireHwid(), expectedNonce});
   }
 
   const std::optional<std::string> rawPayloadOpt = ExtractJsonString(responseJson, "payload");
@@ -1865,7 +1875,7 @@ void AuthForgeClient::ApplySignedResponse(
   // proxy could answer every machine with the response issued for one
   // purchased license. Older servers omit both members.
   {
-    const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", SettledHwid());
+    const bool sameDevice = SignedMemberMatches(payloadJson, "hwid", RequireHwid());
     const bool sameLicense = !licenseKey.has_value() || SignedMemberMatches(payloadJson, "licenseKey", *licenseKey);
     if (!sameDevice || !sameLicense) {
       throw AuthForgeError("signature_mismatch",
@@ -3051,20 +3061,38 @@ void AuthForgeClient::SettleHwid() const {
   std::string readWord;
   std::string reason;
   std::string address;
+  std::string unusable;
   if (read.id.has_value()) {
     hwid = HwidFromMachineId(appId_, *read.id);
     source = "machine-id";
     readWord = "late";
   } else {
-    hwid = HwidFromMachineId(appId_, "legacy:" + ComputeLegacyFingerprint(&address));
-    source = "legacy";
-    // Only a word of the list is ever reported.
-    reason = IsWordOf(HwidFallbackReasons(), read.code) ? read.code : std::string("error");
-    // The fallback is a different identity for the same machine: say so.
-    std::cerr << "AuthForge: could not read the OS machine id (" << read.reason
-              << "); using the legacy fingerprint as the HWID\n";
+    const std::string failure = read.reason.empty() ? std::string("no reason given") : read.reason;
+    const LegacyInputs inputs = ReadLegacyInputs();
+    if (!IsUsableFallback(inputs.mac, inputs.disk)) {
+      // Only the processor is left of such a fingerprint: the same HWID on
+      // every machine with it, for example in every container of one host.
+      // Such an ID cannot hold a seat, so the client has none and no request
+      // is sent (RequireHwid).
+      unusable = "the OS machine id could not be read (" + failure +
+                 ") and the fallback fingerprint has no network address and no disk serial, so it would be the same "
+                 "on every machine with this processor";
+      source = "unavailable";
+      std::cerr << "AuthForge: this machine has no usable device ID (" << unusable << "); set hwidOverride. See "
+                << kHwidOverrideDocsUrl << "\n";
+    } else {
+      hwid = HwidFromMachineId(appId_, "legacy:" + LegacyFingerprint(inputs));
+      source = "legacy";
+      // Only a word of the list is ever reported.
+      reason = IsWordOf(HwidFallbackReasons(), read.code) ? read.code : std::string("error");
+      address = IsMissingMacAddress(inputs.mac) ? "none" : "found";
+      // The fallback is a different identity for the same machine: say so.
+      std::cerr << "AuthForge: could not read the OS machine id (" << failure
+                << "); using the legacy fingerprint as the HWID\n";
+    }
   }
   hwid_.swap(hwid);
+  hwidUnusable_.swap(unusable);
   hwidSource_.swap(source);
   hwidRead_.swap(readWord);
   hwidFallbackReason_.swap(reason);
@@ -3108,21 +3136,49 @@ std::vector<std::pair<std::string, std::string>> AuthForgeClient::HwidReportFiel
 }
 
 std::vector<std::pair<std::string, std::string>> AuthForgeClient::HwidReport() const {
-  SettledHwid();
+  // A client without a usable device ID reports nothing: it sends nothing.
+  RequireHwid();
   return HwidReportFields(hwidSource_, hwidRead_, hwidFallbackReason_, hwidFallbackAddress_);
 }
 
-std::string AuthForgeClient::ComputeLegacyFingerprint(std::string *address) const {
-  const HwidTestHooks &hooks = HwidHooks();
-  const std::string mac = hooks.macAddress ? hooks.macAddress() : SafeMacAddress();
-  const std::string cpu = SafeCpuInfo();
-  const std::string disk = hooks.diskSerial ? hooks.diskSerial() : SafeDiskSerial();
-  const std::string material = "mac:" + mac + "|cpu:" + cpu + "|disk:" + disk;
-  if (address != nullptr) {
-    const bool zeros = !mac.empty() && mac.find_first_not_of('0') == std::string::npos;
-    *address = (mac.empty() || mac == "mac-unavailable" || zeros) ? "none" : "found";
+const std::string &AuthForgeClient::RequireHwid() const {
+  const std::string &hwid = SettledHwid();
+  if (!hwidUnusable_.empty()) {
+    throw HwidOverrideRequired();
   }
-  return Sha256Hex(material);
+  return hwid;
+}
+
+AuthForgeError AuthForgeClient::HwidOverrideRequired() const {
+  return AuthForgeError(kHwidOverrideRequiredCode,
+                        std::string(kHwidOverrideRequiredCode) + ": this machine has no usable device ID: " +
+                            hwidUnusable_ + ". Set hwidOverride to an identifier you control. See " +
+                            kHwidOverrideDocsUrl);
+}
+
+AuthForgeClient::LegacyInputs AuthForgeClient::ReadLegacyInputs() const {
+  const HwidTestHooks &hooks = HwidHooks();
+  LegacyInputs inputs;
+  inputs.mac = hooks.macAddress ? hooks.macAddress() : SafeMacAddress();
+  inputs.cpu = SafeCpuInfo();
+  inputs.disk = hooks.diskSerial ? hooks.diskSerial() : SafeDiskSerial();
+  return inputs;
+}
+
+std::string AuthForgeClient::LegacyFingerprint(const LegacyInputs &inputs) {
+  return Sha256Hex("mac:" + inputs.mac + "|cpu:" + inputs.cpu + "|disk:" + inputs.disk);
+}
+
+bool AuthForgeClient::IsMissingMacAddress(const std::string &mac) {
+  return mac == "mac-unavailable" || mac.find_first_not_of('0') == std::string::npos;
+}
+
+bool AuthForgeClient::IsMissingDiskInput(const std::string &disk) {
+  return disk == "empty" || disk == "unavailable" || disk == "disk-unavailable";
+}
+
+bool AuthForgeClient::IsUsableFallback(const std::string &mac, const std::string &disk) {
+  return !(IsMissingMacAddress(mac) && IsMissingDiskInput(disk));
 }
 
 std::string AuthForgeClient::SafeMacAddress() const {
@@ -3298,7 +3354,9 @@ std::string AuthForgeClient::SafeDiskSerial() const {
     }
     return "unavailable";
 #elif defined(__APPLE__)
-    return RunLegacyCommand("/usr/sbin/system_profiler", {"SPStorageDataType"});
+    // The same command as before, read in another way: the data volume's
+    // UUID from the whole report, not the report's first 256 characters.
+    return RunMacosStorageReport("/usr/sbin/system_profiler", {"SPStorageDataType"});
 #else
     return "disk-unavailable";
 #endif
@@ -3321,6 +3379,94 @@ std::string AuthForgeClient::RunLegacyCommand(const std::string &program, const 
   (void)limit;
   return "unavailable";
 #endif
+}
+
+std::string AuthForgeClient::RunMacosStorageReport(const std::string &program, const std::vector<std::string> &args,
+                                                   std::chrono::milliseconds limit) {
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+  const ProcessRun run = RunProcess(program, args, limit);
+  if (run.timedOut || !run.started || (!run.exitedZero && run.output.empty())) {
+    return "unavailable";
+  }
+  return MacosDiskInput(run.output);
+#else
+  (void)program;
+  (void)args;
+  (void)limit;
+  return "unavailable";
+#endif
+}
+
+std::string AuthForgeClient::MacosDiskInput(const std::string &report) {
+  const auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+  const auto isHex = [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  };
+  std::vector<std::string> lines;
+  for (std::size_t start = 0; start <= report.size();) {
+    std::size_t end = report.find('\n', start);
+    if (end == std::string::npos) {
+      end = report.size();
+    }
+    std::size_t first = start;
+    std::size_t last = end;
+    while (first < last && isSpace(report[first])) {
+      ++first;
+    }
+    while (last > first && isSpace(report[last - 1])) {
+      --last;
+    }
+    lines.emplace_back(report, first, last - first);
+    start = end + 1;
+  }
+  // The first token of the shape 8-4-4-4-12 hex digits, anywhere in a line.
+  const auto uuidIn = [&isHex](const std::string &line) -> std::optional<std::string> {
+    constexpr std::size_t kLength = 36;
+    for (std::size_t at = 0; at + kLength <= line.size(); ++at) {
+      bool match = true;
+      for (std::size_t i = 0; i < kLength && match; ++i) {
+        const char c = line[at + i];
+        match = (i == 8 || i == 13 || i == 18 || i == 23) ? c == '-' : isHex(c);
+      }
+      if (match) {
+        std::string token = line.substr(at, kLength);
+        for (char &c : token) {
+          if (c >= 'A' && c <= 'F') {
+            c = static_cast<char>(c - 'A' + 'a');
+          }
+        }
+        return token;
+      }
+    }
+    return std::nullopt;
+  };
+  // The UUID of the volume mounted at `mountPoint`: of the first line that
+  // ends with ": " + mountPoint, the value is what stands after the label,
+  // whatever the label is; the volume's other lines follow it up to the
+  // blank line that ends them.
+  const auto volumeUuid = [&lines, &uuidIn](const std::string &mountPoint) -> std::optional<std::string> {
+    const std::string tail = ": " + mountPoint;
+    for (std::size_t at = 0; at < lines.size(); ++at) {
+      const std::string &line = lines[at];
+      if (line.size() < tail.size() || line.compare(line.size() - tail.size(), tail.size(), tail) != 0) {
+        continue;
+      }
+      for (std::size_t i = at + 1; i < lines.size() && !lines[i].empty(); ++i) {
+        if (std::optional<std::string> token = uuidIn(lines[i])) {
+          return token;
+        }
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  };
+  if (std::optional<std::string> data = volumeUuid("/System/Volumes/Data")) {
+    return *data;
+  }
+  if (std::optional<std::string> root = volumeUuid("/")) {
+    return *root;
+  }
+  return "empty";
 }
 
 std::string AuthForgeClient::LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero) {
