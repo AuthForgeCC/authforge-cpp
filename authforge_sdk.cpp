@@ -3083,10 +3083,20 @@ bool AuthForgeClient::SettleHwid(std::string *notSettled) const {
   // writer of its own that asks this client for its HWID.
   std::string line;
   bool settled = false;
+  // How many reads had ended undecided when this call began.
+  const unsigned undecidedReadsSeen = hwidUndecidedReads_.load(std::memory_order_acquire);
   {
     std::lock_guard<std::mutex> guard(hwidLock_);
     if (hwidSettled_.load(std::memory_order_relaxed)) {
       return true;
+    }
+    if (hwidUndecidedReads_.load(std::memory_order_relaxed) != undecidedReadsSeen) {
+      // A read ended undecided while this call waited for the lock: that is
+      // this call's answer too, and no disk command is started for it.
+      if (notSettled != nullptr) {
+        *notSettled = hwidUndecidedWhy_;
+      }
+      return false;
     }
     // Everything is worked out first and stored at the end, so a client is
     // either undecided or decided, never halfway.
@@ -3143,6 +3153,8 @@ bool AuthForgeClient::SettleHwid(std::string *notSettled) const {
       if (notSettled != nullptr) {
         *notSettled = undecided;
       }
+      hwidUndecidedWhy_.swap(undecided);
+      hwidUndecidedReads_.fetch_add(1, std::memory_order_release);
     } else {
       hwid_.swap(hwid);
       hwidUnusable_.swap(unusable);

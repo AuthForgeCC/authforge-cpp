@@ -1818,6 +1818,70 @@ private:
   std::filesystem::path path_;
 };
 
+// Callers that wait for the lock while a read ends undecided take that
+// read's answer and start no disk command of their own: eight threads, one
+// read. A call that begins after the read ended reads again.
+void TestCallersWaitingForAnUndecidedRead() {
+  const std::string label = "disk timeout/waiting callers";
+  FakeMachine machine(NoId("no-file"), NoId("no-file"), "mac-unavailable");
+  const int count = 8;
+  const auto diskReads = std::make_shared<std::atomic<int>>(0);
+  const auto started = std::make_shared<std::atomic<int>>(0);
+  HwidTestAccess::SetDiskSerial([diskReads, started, count]() {
+    if (diskReads->fetch_add(1) == 0) {
+      // The slow disk command: it ends after every caller has begun its
+      // call, with time for each of them to reach the lock.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (started->load() < count && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return std::string("unavailable");
+  });
+  HwidTestAccess::SetDiskTimedOut([]() { return true; });
+  CerrCapture stderrText;
+  const auto client = ReportClient();
+  std::vector<std::string> answers(count, "unset");
+  std::vector<std::thread> threads;
+  for (int i = 0; i < count; ++i) {
+    threads.emplace_back([&, i]() {
+      ++*started;
+      // One call each: a second call would begin after the read ended.
+      if (i % 3 == 0) {
+        answers[i] = "hwid:" + client->GetHwid();
+      } else if (i % 3 == 1) {
+        answers[i] = "source:" + client->GetHwidSource();
+      } else {
+        std::string what;
+        answers[i] = "error:" + ThrownCode([&]() { client->CreateActivationRequest(); }, &what) + "|" + what;
+      }
+    });
+  }
+  for (std::thread &thread : threads) {
+    thread.join();
+  }
+  Check(diskReads->load() == 1 && machine.LateReads() == 1,
+        label + ": one read of the machine id and one disk command for the eight callers (got " +
+            std::to_string(machine.LateReads()) + " and " + std::to_string(diskReads->load()) + ")");
+  const std::string refused = "error:hwid_override_required|hwid_override_required: this machine has no usable device ID: ";
+  const std::string again = "the disk command did not answer in time; the SDK reads again at the next call that needs the HWID";
+  for (int i = 0; i < count; ++i) {
+    const bool same = i % 3 == 0   ? answers[i] == "hwid:"
+                      : i % 3 == 1 ? answers[i] == "source:unavailable"
+                                   : answers[i].rfind(refused, 0) == 0 && answers[i].find(again) != std::string::npos;
+    Check(same, label + ": every caller has the answer of that read (got " + answers[i] + ")");
+  }
+  const std::string text = stderrText.Text();
+  Check(!HwidTestAccess::Settled(*client) && text.find("no usable device ID") != std::string::npos &&
+            text.find("no usable device ID") == text.rfind("no usable device ID"),
+        label + ": nothing is decided, and the line is written once (got " + text + ")");
+  // A call that begins after that read ended reads again.
+  Check(client->GetHwid().empty() && diskReads->load() == 2 && machine.LateReads() == 2,
+        label + ": a later call reads again (got " + std::to_string(diskReads->load()) + " disk reads)");
+  Check(stderrText.Text() == text, label + ": and writes no second line");
+}
+
 // How the network address and the processor of the fingerprint are read:
 // which one is taken, and its text. A change to any of this changes the
 // HWID of every machine on the fallback.
@@ -2015,6 +2079,7 @@ int main(int argc, char **argv) {
     if (argc > 2) {
       TestDiskTimeout(argv[2]);
     }
+    TestCallersWaitingForAnUndecidedRead();
     TestFingerprintInputs();
 
     // Any 32-byte key is accepted by the constructor; no network is used.

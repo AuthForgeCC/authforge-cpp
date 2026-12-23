@@ -942,7 +942,10 @@ private:
   /// the fingerprint would not be used (no network address) and its disk
   /// input is missing only because the disk command ran out of time. A slow
   /// command is not a machine without a disk serial, so the next call that
-  /// needs the HWID reads again, the machine id first. The line on stderr
+  /// needs the HWID reads again, the machine id first. A call that waited
+  /// for the lock while such a read ended takes that read's answer (false,
+  /// the same notSettled) and reads nothing itself: only a call that begins
+  /// after the read ended reads again. The line on stderr
   /// about that is written once per client. Throws only when memory runs
   /// out (or a test's stand-in throws); nothing is decided then either.
   bool SettleHwid(std::string *notSettled = nullptr) const;
@@ -1190,6 +1193,11 @@ private:
   // Under hwidLock_: the line about a disk command that did not answer in
   // time has been written for this client.
   mutable bool hwidNotSettledWarned_ = false;
+  // How many reads ended undecided (written under hwidLock_), and why the
+  // last of them did (under hwidLock_). A call that waited for the lock
+  // while one ended takes its answer and starts no disk command of its own.
+  mutable std::atomic<unsigned> hwidUndecidedReads_{0};
+  mutable std::string hwidUndecidedWhy_;
   std::optional<OfflineLicense> offlineLicense_;
   std::optional<AuthForgeFailure> lastFailure_;
   std::unordered_set<std::string> knownServerErrors_ = {
