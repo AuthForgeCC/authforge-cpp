@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -610,13 +611,21 @@ public:
   ///
   /// When the OS machine id could not be read in the constructor, the first
   /// call that needs the HWID (this one included) reads it once more before
-  /// the SDK falls back to the legacy fingerprint; on macOS that read can
-  /// take up to 5 s. From then on the HWID is fixed for the life of the
-  /// client, and the reference stays valid and unchanged for as long.
+  /// the SDK falls back to the legacy fingerprint. That call can block: the
+  /// second read takes up to 5 s on macOS (one run of ioreg) and no time on
+  /// Linux (two files) and Windows (the registry); only when it fails too,
+  /// the fingerprint's disk command (lsblk, WMIC.exe, system_profiler) may
+  /// run for up to 10 s more. From then on the HWID is fixed for the life of
+  /// the client, and the reference stays valid and unchanged for as long.
   ///
   /// Empty on a machine without a usable device ID (GetHwidSource() is
   /// "unavailable").
-  const std::string &GetHwid() const noexcept { return SettledHwid(); }
+  ///
+  /// Never throws. When the HWID could not be decided in this call (memory
+  /// ran out, or the fingerprint has no network address and its disk command
+  /// did not answer in time), nothing is decided: this call returns an empty
+  /// string and the next call that needs the HWID reads again.
+  const std::string &GetHwid() const noexcept;
 
   /// Where GetHwid() comes from: "machine-id" (the OS machine id: macOS
   /// IOPlatformUUID, Linux /etc/machine-id, Windows MachineGuid), "legacy"
@@ -632,10 +641,11 @@ public:
   /// machine with this processor. GetHwid() is then empty, one line on
   /// stderr says why, and every call that needs the HWID fails with
   /// hwid_override_required without sending a request: pass hwidOverride.
-  const std::string &GetHwidSource() const noexcept {
-    SettledHwid();
-    return hwidSource_;
-  }
+  ///
+  /// Never throws. When the HWID could not be decided in this call (see
+  /// GetHwid()), this call returns "unavailable" and the next call that
+  /// needs the HWID reads again.
+  const std::string &GetHwidSource() const noexcept;
 
   /// Build an activation request (`.authforge-request`) for this machine.
   /// No network, no session, no app secret. machineName is omitted unless
@@ -906,11 +916,13 @@ private:
   /// need a session give the fallback fingerprint a network address, so
   /// that they also run on a machine without a usable device ID): a stand-in
   /// for the read of the OS machine id, and for the network address and the
-  /// disk serial of the legacy fingerprint.
+  /// disk serial of the legacy fingerprint. diskTimedOut, asked after
+  /// diskSerial, says whether that stand-in read ran out of time.
   struct HwidTestHooks {
     std::function<MachineIdRead(bool late)> readMachineId;
     std::function<std::string()> macAddress;
     std::function<std::string()> diskSerial;
+    std::function<bool()> diskTimedOut;
   };
   static HwidTestHooks &HwidHooks() noexcept;
   /// Decides the HWID of a client whose machine id could not be read in the
@@ -919,25 +931,34 @@ private:
   /// that has neither a network address nor a disk input (IsUsableFallback)
   /// is not used: the client then has no HWID (hwid_ stays empty, the source
   /// is "unavailable", hwidUnusable_ says why) and one line on stderr says
-  /// to set hwidOverride. Runs once, under hwidLock_; afterwards hwid_ and
-  /// what is reported with it never change. Throws only when memory runs
-  /// out; nothing is decided then.
-  void SettleHwid() const;
-  /// hwid_, settled first.
-  const std::string &SettledHwid() const {
-    if (!hwidSettled_.load(std::memory_order_acquire)) {
-      SettleHwid();
-    }
-    return hwid_;
-  }
+  /// to set hwidOverride. Decides once, under hwidLock_; afterwards hwid_ and
+  /// what is reported with it never change. The line for stderr is written
+  /// after the lock is released, by the call that decided, so a stderr
+  /// writer of the app that asks this client for its HWID gets the decided
+  /// value and does not wait for the lock this call holds.
+  ///
+  /// Returns true when the HWID is decided (by this call or before). One
+  /// case is left undecided, and false is returned with why in notSettled:
+  /// the fingerprint would not be used (no network address) and its disk
+  /// input is missing only because the disk command ran out of time. A slow
+  /// command is not a machine without a disk serial, so the next call that
+  /// needs the HWID reads again, the machine id first. The line on stderr
+  /// about that is written once per client. Throws only when memory runs
+  /// out (or a test's stand-in throws); nothing is decided then either.
+  bool SettleHwid(std::string *notSettled = nullptr) const;
+  /// hwid_ when the HWID is decided, after trying to decide it; an empty
+  /// string, which is not hwid_, for a call that left it undecided
+  /// (notSettled then says why). For the offline file checks: a file bound
+  /// to devices does not match an empty HWID.
+  const std::string &HwidOrEmpty(std::string *notSettled = nullptr) const;
   /// The HWID for a request, an activation request or the check of a signed
   /// answer. Throws HwidOverrideRequired() on a machine without a usable
-  /// device ID, so that no request is built with an HWID other machines
-  /// share.
+  /// device ID, and for a call that left the HWID undecided, so that no
+  /// request is built with an HWID other machines share.
   const std::string &RequireHwid() const;
   /// The error of a client without a usable device ID: the code
   /// hwid_override_required with why and what to change.
-  AuthForgeError HwidOverrideRequired() const;
+  static AuthForgeError HwidOverrideRequired(const std::string &why);
   /// The request members that say where the HWID came from: hwidSource, and
   /// with it hwidRead ("machine-id") or hwidFallbackReason and
   /// hwidFallbackAddress ("legacy"). Fixed words only (HwidReportWords);
@@ -968,6 +989,8 @@ private:
     std::string mac;
     std::string cpu;
     std::string disk;
+    /// disk is "unavailable" because its command ran past the deadline.
+    bool diskTimedOut = false;
   };
   /// The three inputs of this machine (or the stand-ins a test installed).
   LegacyInputs ReadLegacyInputs() const;
@@ -986,15 +1009,51 @@ private:
   /// example) and cannot hold a seat. Pinned by hwid_vectors.json,
   /// "unusable".
   static bool IsUsableFallback(const std::string &mac, const std::string &disk);
+  // How the network address and the processor are read. The three
+  // functions below take what the operating system returned, so that
+  // tests/hwid_vectors_test.cpp can hold them to what 3.2.0 did on every
+  // OS: a change to any of them changes the HWID of every machine on the
+  // fallback.
+  /// One link-layer address as the OS lists it.
+  struct LinkAddress {
+    bool loopback = false;
+    std::vector<unsigned char> bytes;
+  };
+  /// Windows (GetAdaptersAddresses, every adapter in the order listed,
+  /// loopback false) and macOS (getifaddrs, the AF_LINK entries in the order
+  /// listed): the first address that is not a loopback interface's and has
+  /// at least one byte, as lower-case hex without separators, whatever its
+  /// bytes are (all zeros too); "mac-unavailable" when there is none.
+  static std::string FirstLinkAddress(const std::vector<LinkAddress> &addresses);
+  /// Linux: of the entries of netPath (/sys/class/net) in the order the
+  /// directory lists them, the first whose "address" file holds, after
+  /// trimming, lower-casing and removing the colons, something other than
+  /// nothing and "000000000000" (the loopback interface); "mac-unavailable"
+  /// when there is none or the directory is not there.
+  static std::string LinuxMacAddressIn(const std::filesystem::path &netPath);
+  /// Linux, from the text of /proc/cpuinfo: the value (after the colon,
+  /// trimmed) of the first line that starts with "model name", "Hardware"
+  /// or "Processor" (as written: "processor : 0" is not one) and has a
+  /// colon; without such a line the first 256 characters of the text with
+  /// its white space compacted; "cpu-unavailable" for an empty text.
+  static std::string LinuxCpuInfo(const std::string &cpuinfo);
+  /// Windows on x86 and x64: the vendor string of CPUID leaf 0 (the bytes of
+  /// EBX, EDX, ECX in that order; cpuid0 is EAX, EBX, ECX, EDX), "-", and
+  /// SYSTEM_INFO::dwProcessorType in decimal, for example "GenuineIntel-8664".
+  static std::string WindowsCpuInfo(const std::array<int, 4> &cpuid0, unsigned long processorType);
   std::string SafeMacAddress() const;
   std::string SafeCpuInfo() const;
-  std::string SafeDiskSerial() const;
+  /// timedOut, when given, receives whether the value is "unavailable"
+  /// because the disk command ran past its deadline.
+  std::string SafeDiskSerial(bool *timedOut = nullptr) const;
   /// Runs `program` (an absolute path) with `args`, without a shell, with
   /// stdin and stderr on the null device, no console window on Windows and a
   /// deadline (10 s unless a test passes another), and returns
-  /// LegacyCommandOutput of its stdout ("unavailable" past the deadline).
+  /// LegacyCommandOutput of its stdout ("unavailable" past the deadline;
+  /// timedOut, when given, is then set to true, and to false otherwise).
   static std::string RunLegacyCommand(const std::string &program, const std::vector<std::string> &args,
-                                      std::chrono::milliseconds limit = std::chrono::seconds(10));
+                                      std::chrono::milliseconds limit = std::chrono::seconds(10),
+                                      bool *timedOut = nullptr);
   /// The value 2.0.1 derived from a command's stdout, which it read through
   /// _popen/popen and fgets: on Windows text mode (CR LF -> LF, Ctrl+Z ends
   /// the stream), each fgets piece (a line, at most 255 bytes) up to its
@@ -1019,9 +1078,11 @@ private:
   /// The disk input on macOS from one run of `program` (system_profiler):
   /// run as RunLegacyCommand runs it, and "unavailable" in the same cases
   /// (it did not start, ran past the deadline, or exited non-zero with no
-  /// output); otherwise MacosDiskInput of everything it printed.
+  /// output); otherwise MacosDiskInput of everything it printed. timedOut
+  /// as for RunLegacyCommand.
   static std::string RunMacosStorageReport(const std::string &program, const std::vector<std::string> &args,
-                                           std::chrono::milliseconds limit = std::chrono::seconds(10));
+                                           std::chrono::milliseconds limit = std::chrono::seconds(10),
+                                           bool *timedOut = nullptr);
 
   static bool ExtractJsonValue(const std::string &json, const std::string &key, JsonValue &outValue);
   static std::optional<std::string> ExtractJsonString(const std::string &json, const std::string &key);
@@ -1126,6 +1187,9 @@ private:
   mutable std::string hwidFallbackAddress_;
   mutable std::mutex hwidLock_;
   mutable std::atomic<bool> hwidSettled_{false};
+  // Under hwidLock_: the line about a disk command that did not answer in
+  // time has been written for this client.
+  mutable bool hwidNotSettledWarned_ = false;
   std::optional<OfflineLicense> offlineLicense_;
   std::optional<AuthForgeFailure> lastFailure_;
   std::unordered_set<std::string> knownServerErrors_ = {

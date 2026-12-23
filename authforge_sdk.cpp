@@ -3048,56 +3048,143 @@ AuthForgeClient::MachineIdRead AuthForgeClient::ReadMachineId(bool late) {
   return hooks.readMachineId ? hooks.readMachineId(late) : ReadOsMachineId(late);
 }
 
-void AuthForgeClient::SettleHwid() const {
-  std::lock_guard<std::mutex> guard(hwidLock_);
-  if (hwidSettled_.load(std::memory_order_relaxed)) {
+namespace {
+
+// A line for stderr about the HWID. Written outside every lock of the
+// client, and never an error of the call that needed the HWID.
+void WriteHwidLine(const std::string &line) noexcept {
+  if (line.empty()) {
     return;
   }
-  // Everything is worked out first and stored at the end, so a client is
-  // either undecided or decided, never halfway.
-  MachineIdRead read = ReadMachineId(true);
-  std::string hwid;
-  std::string source;
-  std::string readWord;
-  std::string reason;
-  std::string address;
-  std::string unusable;
-  if (read.id.has_value()) {
-    hwid = HwidFromMachineId(appId_, *read.id);
-    source = "machine-id";
-    readWord = "late";
-  } else {
-    const std::string failure = read.reason.empty() ? std::string("no reason given") : read.reason;
-    const LegacyInputs inputs = ReadLegacyInputs();
-    if (!IsUsableFallback(inputs.mac, inputs.disk)) {
-      // Only the processor is left of such a fingerprint: the same HWID on
-      // every machine with it, for example in every container of one host.
-      // Such an ID cannot hold a seat, so the client has none and no request
-      // is sent (RequireHwid).
-      unusable = "the OS machine id could not be read (" + failure +
-                 ") and the fallback fingerprint has no network address and no disk serial, so it would be the same "
-                 "on every machine with this processor";
-      source = "unavailable";
-      std::cerr << "AuthForge: this machine has no usable device ID (" << unusable << "); set hwidOverride. See "
-                << kHwidOverrideDocsUrl << "\n";
+  try {
+    std::cerr << line;
+  } catch (...) {
+  }
+}
+
+// What GetHwid() and GetHwidSource() answer for a call that left the HWID
+// undecided. Not members of a client: a later call may decide and write the
+// members, and a reference handed out before must not see that.
+const std::string &UndecidedHwid() noexcept {
+  static const std::string empty;
+  return empty;
+}
+
+// Eleven characters: held inside the string object, so nothing is allocated.
+const std::string &UndecidedHwidSource() noexcept {
+  static const std::string unavailable("unavailable");
+  return unavailable;
+}
+
+} // namespace
+
+bool AuthForgeClient::SettleHwid(std::string *notSettled) const {
+  // Written once the lock is released: the app may have given stderr a
+  // writer of its own that asks this client for its HWID.
+  std::string line;
+  bool settled = false;
+  {
+    std::lock_guard<std::mutex> guard(hwidLock_);
+    if (hwidSettled_.load(std::memory_order_relaxed)) {
+      return true;
+    }
+    // Everything is worked out first and stored at the end, so a client is
+    // either undecided or decided, never halfway.
+    MachineIdRead read = ReadMachineId(true);
+    std::string hwid;
+    std::string source;
+    std::string readWord;
+    std::string reason;
+    std::string address;
+    std::string unusable;
+    std::string undecided;
+    if (read.id.has_value()) {
+      hwid = HwidFromMachineId(appId_, *read.id);
+      source = "machine-id";
+      readWord = "late";
     } else {
-      hwid = HwidFromMachineId(appId_, "legacy:" + LegacyFingerprint(inputs));
-      source = "legacy";
-      // Only a word of the list is ever reported.
-      reason = IsWordOf(HwidFallbackReasons(), read.code) ? read.code : std::string("error");
-      address = IsMissingMacAddress(inputs.mac) ? "none" : "found";
-      // The fallback is a different identity for the same machine: say so.
-      std::cerr << "AuthForge: could not read the OS machine id (" << failure
-                << "); using the legacy fingerprint as the HWID\n";
+      const std::string failure = read.reason.empty() ? std::string("no reason given") : read.reason;
+      const LegacyInputs inputs = ReadLegacyInputs();
+      if (!IsUsableFallback(inputs.mac, inputs.disk)) {
+        if (inputs.diskTimedOut) {
+          // A disk command that ran out of time is not a machine without a
+          // disk serial: refuse this call and read again at the next one.
+          undecided = "the OS machine id could not be read (" + failure +
+                      "), the fallback fingerprint has no network address, and the disk command did not answer in "
+                      "time; the SDK reads again at the next call that needs the HWID";
+        } else {
+          // Only the processor is left of such a fingerprint: the same HWID
+          // on every machine with it, for example in every container of one
+          // host. Such an ID cannot hold a seat, so the client has none and
+          // no request is sent (RequireHwid).
+          unusable = "the OS machine id could not be read (" + failure +
+                     ") and the fallback fingerprint has no network address and no disk serial, so it would be the "
+                     "same on every machine with this processor";
+          source = "unavailable";
+        }
+      } else {
+        hwid = HwidFromMachineId(appId_, "legacy:" + LegacyFingerprint(inputs));
+        source = "legacy";
+        // Only a word of the list is ever reported.
+        reason = IsWordOf(HwidFallbackReasons(), read.code) ? read.code : std::string("error");
+        address = IsMissingMacAddress(inputs.mac) ? "none" : "found";
+        // The fallback is a different identity for the same machine: say so.
+        line = "AuthForge: could not read the OS machine id (" + failure +
+               "); using the legacy fingerprint as the HWID\n";
+      }
+    }
+    const std::string &why = undecided.empty() ? unusable : undecided;
+    if (!why.empty() && (undecided.empty() || !hwidNotSettledWarned_)) {
+      line = "AuthForge: this machine has no usable device ID (" + why + "); set hwidOverride. See " +
+             kHwidOverrideDocsUrl + "\n";
+    }
+    if (!undecided.empty()) {
+      hwidNotSettledWarned_ = true;
+      if (notSettled != nullptr) {
+        *notSettled = undecided;
+      }
+    } else {
+      hwid_.swap(hwid);
+      hwidUnusable_.swap(unusable);
+      hwidSource_.swap(source);
+      hwidRead_.swap(readWord);
+      hwidFallbackReason_.swap(reason);
+      hwidFallbackAddress_.swap(address);
+      hwidSettled_.store(true, std::memory_order_release);
+      settled = true;
     }
   }
-  hwid_.swap(hwid);
-  hwidUnusable_.swap(unusable);
-  hwidSource_.swap(source);
-  hwidRead_.swap(readWord);
-  hwidFallbackReason_.swap(reason);
-  hwidFallbackAddress_.swap(address);
-  hwidSettled_.store(true, std::memory_order_release);
+  WriteHwidLine(line);
+  return settled;
+}
+
+const std::string &AuthForgeClient::GetHwid() const noexcept {
+  try {
+    if (hwidSettled_.load(std::memory_order_acquire) || SettleHwid()) {
+      return hwid_;
+    }
+  } catch (...) {
+    // Nothing was decided; the next call tries again.
+  }
+  return UndecidedHwid();
+}
+
+const std::string &AuthForgeClient::GetHwidSource() const noexcept {
+  try {
+    if (hwidSettled_.load(std::memory_order_acquire) || SettleHwid()) {
+      return hwidSource_;
+    }
+  } catch (...) {
+    // Nothing was decided; the next call tries again.
+  }
+  return UndecidedHwidSource();
+}
+
+const std::string &AuthForgeClient::HwidOrEmpty(std::string *notSettled) const {
+  if (hwidSettled_.load(std::memory_order_acquire) || SettleHwid(notSettled)) {
+    return hwid_;
+  }
+  return UndecidedHwid();
 }
 
 const std::vector<std::string> &AuthForgeClient::HwidReportWords(const std::string &list) {
@@ -3142,18 +3229,20 @@ std::vector<std::pair<std::string, std::string>> AuthForgeClient::HwidReport() c
 }
 
 const std::string &AuthForgeClient::RequireHwid() const {
-  const std::string &hwid = SettledHwid();
-  if (!hwidUnusable_.empty()) {
-    throw HwidOverrideRequired();
+  std::string notSettled;
+  if (!hwidSettled_.load(std::memory_order_acquire) && !SettleHwid(&notSettled)) {
+    throw HwidOverrideRequired(notSettled);
   }
-  return hwid;
+  if (!hwidUnusable_.empty()) {
+    throw HwidOverrideRequired(hwidUnusable_);
+  }
+  return hwid_;
 }
 
-AuthForgeError AuthForgeClient::HwidOverrideRequired() const {
+AuthForgeError AuthForgeClient::HwidOverrideRequired(const std::string &why) {
   return AuthForgeError(kHwidOverrideRequiredCode,
-                        std::string(kHwidOverrideRequiredCode) + ": this machine has no usable device ID: " +
-                            hwidUnusable_ + ". Set hwidOverride to an identifier you control. See " +
-                            kHwidOverrideDocsUrl);
+                        std::string(kHwidOverrideRequiredCode) + ": this machine has no usable device ID: " + why +
+                            ". Set hwidOverride to an identifier you control. See " + kHwidOverrideDocsUrl);
 }
 
 AuthForgeClient::LegacyInputs AuthForgeClient::ReadLegacyInputs() const {
@@ -3161,7 +3250,12 @@ AuthForgeClient::LegacyInputs AuthForgeClient::ReadLegacyInputs() const {
   LegacyInputs inputs;
   inputs.mac = hooks.macAddress ? hooks.macAddress() : SafeMacAddress();
   inputs.cpu = SafeCpuInfo();
-  inputs.disk = hooks.diskSerial ? hooks.diskSerial() : SafeDiskSerial();
+  if (hooks.diskSerial) {
+    inputs.disk = hooks.diskSerial();
+    inputs.diskTimedOut = hooks.diskTimedOut && hooks.diskTimedOut();
+  } else {
+    inputs.disk = SafeDiskSerial(&inputs.diskTimedOut);
+  }
   return inputs;
 }
 
@@ -3181,6 +3275,70 @@ bool AuthForgeClient::IsUsableFallback(const std::string &mac, const std::string
   return !(IsMissingMacAddress(mac) && IsMissingDiskInput(disk));
 }
 
+std::string AuthForgeClient::FirstLinkAddress(const std::vector<LinkAddress> &addresses) {
+  for (const LinkAddress &address : addresses) {
+    if (address.loopback || address.bytes.empty()) {
+      continue;
+    }
+    std::ostringstream oss;
+    for (const unsigned char byte : address.bytes) {
+      oss << std::hex << std::nouppercase;
+      oss.width(2);
+      oss.fill('0');
+      oss << static_cast<int>(byte);
+    }
+    return oss.str();
+  }
+  return "mac-unavailable";
+}
+
+std::string AuthForgeClient::LinuxMacAddressIn(const std::filesystem::path &netPath) {
+  namespace fs = std::filesystem;
+  if (!fs::exists(netPath)) {
+    return "mac-unavailable";
+  }
+  for (const auto &entry : fs::directory_iterator(netPath)) {
+    const fs::path addressPath = entry.path() / "address";
+    if (!fs::exists(addressPath)) {
+      continue;
+    }
+    std::ifstream file(addressPath);
+    std::string mac;
+    std::getline(file, mac);
+    mac = ToLower(Trim(mac));
+    mac.erase(std::remove(mac.begin(), mac.end(), ':'), mac.end());
+    if (!mac.empty() && mac != "000000000000") {
+      return mac;
+    }
+  }
+  return "mac-unavailable";
+}
+
+std::string AuthForgeClient::LinuxCpuInfo(const std::string &cpuinfo) {
+  std::istringstream lines(cpuinfo);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.rfind("model name", 0) == 0 || line.rfind("Hardware", 0) == 0 || line.rfind("Processor", 0) == 0) {
+      const std::size_t pos = line.find(':');
+      if (pos != std::string::npos) {
+        return Trim(line.substr(pos + 1));
+      }
+    }
+  }
+  const std::string compact = JoinAndCompactWhitespace(cpuinfo);
+  return compact.empty() ? "cpu-unavailable" : compact.substr(0, std::min<std::size_t>(compact.size(), 256));
+}
+
+std::string AuthForgeClient::WindowsCpuInfo(const std::array<int, 4> &cpuid0, unsigned long processorType) {
+  char vendor[13] = {};
+  std::memcpy(vendor + 0, &cpuid0[1], 4);
+  std::memcpy(vendor + 4, &cpuid0[3], 4);
+  std::memcpy(vendor + 8, &cpuid0[2], 4);
+  std::ostringstream oss;
+  oss << vendor << "-" << processorType;
+  return oss.str();
+}
+
 std::string AuthForgeClient::SafeMacAddress() const {
   try {
 #ifdef _WIN32
@@ -3194,77 +3352,37 @@ std::string AuthForgeClient::SafeMacAddress() const {
     if (result != NO_ERROR) {
       return "mac-unavailable";
     }
+    std::vector<LinkAddress> list;
     for (IP_ADAPTER_ADDRESSES *entry = addresses; entry != nullptr; entry = entry->Next) {
-      if (entry->PhysicalAddressLength == 0) {
-        continue;
-      }
-      std::ostringstream oss;
-      for (ULONG i = 0; i < entry->PhysicalAddressLength; ++i) {
-        oss << std::hex << std::nouppercase;
-        oss.width(2);
-        oss.fill('0');
-        oss << static_cast<int>(entry->PhysicalAddress[i]);
-      }
-      const std::string mac = oss.str();
-      if (!mac.empty()) {
-        return mac;
-      }
+      LinkAddress address;
+      address.bytes.assign(entry->PhysicalAddress, entry->PhysicalAddress + entry->PhysicalAddressLength);
+      list.push_back(std::move(address));
     }
-    return "mac-unavailable";
+    return FirstLinkAddress(list);
 #elif defined(__linux__)
-    namespace fs = std::filesystem;
-    const fs::path netPath("/sys/class/net");
-    if (!fs::exists(netPath)) {
-      return "mac-unavailable";
-    }
-    for (const auto &entry : fs::directory_iterator(netPath)) {
-      const fs::path addressPath = entry.path() / "address";
-      if (!fs::exists(addressPath)) {
-        continue;
-      }
-      std::ifstream file(addressPath);
-      std::string mac;
-      std::getline(file, mac);
-      mac = ToLower(Trim(mac));
-      mac.erase(std::remove(mac.begin(), mac.end(), ':'), mac.end());
-      if (!mac.empty() && mac != "000000000000") {
-        return mac;
-      }
-    }
-    return "mac-unavailable";
+    return LinuxMacAddressIn("/sys/class/net");
 #elif defined(__APPLE__)
     struct ifaddrs *ifaddr = nullptr;
     if (getifaddrs(&ifaddr) != 0 || ifaddr == nullptr) {
       return "mac-unavailable";
     }
 
-    std::string mac = "mac-unavailable";
+    std::vector<LinkAddress> list;
     for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-      if (ifa->ifa_addr == nullptr || (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
-        continue;
-      }
-      if (ifa->ifa_addr->sa_family != AF_LINK) {
+      if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_LINK) {
         continue;
       }
       auto *sdl = reinterpret_cast<sockaddr_dl *>(ifa->ifa_addr);
       const unsigned char *base = reinterpret_cast<const unsigned char *>(LLADDR(sdl));
-      if (sdl->sdl_alen <= 0) {
-        continue;
+      LinkAddress address;
+      address.loopback = (ifa->ifa_flags & IFF_LOOPBACK) != 0;
+      if (sdl->sdl_alen > 0) {
+        address.bytes.assign(base, base + sdl->sdl_alen);
       }
-      std::ostringstream oss;
-      for (int i = 0; i < sdl->sdl_alen; ++i) {
-        oss << std::hex << std::nouppercase;
-        oss.width(2);
-        oss.fill('0');
-        oss << static_cast<int>(base[i]);
-      }
-      mac = oss.str();
-      if (!mac.empty()) {
-        break;
-      }
+      list.push_back(std::move(address));
     }
     freeifaddrs(ifaddr);
-    return mac;
+    return FirstLinkAddress(list);
 #else
     return "mac-unavailable";
 #endif
@@ -3276,43 +3394,28 @@ std::string AuthForgeClient::SafeMacAddress() const {
 std::string AuthForgeClient::SafeCpuInfo() const {
   try {
 #ifdef _WIN32
-    char vendor[13] = {};
+    SYSTEM_INFO sysInfo;
+    GetSystemInfo(&sysInfo);
 #if defined(_M_IX86) || defined(_M_X64)
     int cpuInfo[4] = {0, 0, 0, 0};
     __cpuid(cpuInfo, 0);
-    std::memcpy(vendor + 0, &cpuInfo[1], 4);
-    std::memcpy(vendor + 4, &cpuInfo[3], 4);
-    std::memcpy(vendor + 8, &cpuInfo[2], 4);
+    return WindowsCpuInfo({cpuInfo[0], cpuInfo[1], cpuInfo[2], cpuInfo[3]},
+                          static_cast<unsigned long>(sysInfo.dwProcessorType));
 #else
     // __cpuid exists only on x86 and x64 (Windows on ARM64 has no vendor id).
-    std::memcpy(vendor, "unknown", 7);
-#endif
-
-    SYSTEM_INFO sysInfo;
-    GetSystemInfo(&sysInfo);
     std::ostringstream oss;
-    oss << vendor << "-" << static_cast<unsigned long>(sysInfo.dwProcessorType);
+    oss << "unknown"
+        << "-" << static_cast<unsigned long>(sysInfo.dwProcessorType);
     return oss.str();
+#endif
 #elif defined(__linux__)
     std::ifstream cpuFile("/proc/cpuinfo");
     if (!cpuFile.is_open()) {
       return "cpu-unavailable";
     }
-    std::string line;
-    while (std::getline(cpuFile, line)) {
-      if (line.rfind("model name", 0) == 0 || line.rfind("Hardware", 0) == 0 || line.rfind("Processor", 0) == 0) {
-        const std::size_t pos = line.find(':');
-        if (pos != std::string::npos) {
-          return Trim(line.substr(pos + 1));
-        }
-      }
-    }
-    cpuFile.clear();
-    cpuFile.seekg(0, std::ios::beg);
     std::ostringstream all;
     all << cpuFile.rdbuf();
-    const std::string compact = JoinAndCompactWhitespace(all.str());
-    return compact.empty() ? "cpu-unavailable" : compact.substr(0, std::min<std::size_t>(compact.size(), 256));
+    return LinuxCpuInfo(all.str());
 #elif defined(__APPLE__)
     std::array<char, 256> buffer{};
     std::size_t size = buffer.size();
@@ -3332,7 +3435,14 @@ std::string AuthForgeClient::SafeCpuInfo() const {
   }
 }
 
-std::string AuthForgeClient::SafeDiskSerial() const {
+std::string AuthForgeClient::SafeDiskSerial(bool *timedOut) const {
+  bool ranOutOfTime = false;
+  const auto done = [&ranOutOfTime, timedOut](std::string value) {
+    if (timedOut != nullptr) {
+      *timedOut = ranOutOfTime;
+    }
+    return value;
+  };
   try {
     // 2.0.1 ran these through the shell, which found them on PATH; they run
     // directly now, from where the shell found them, with the same arguments.
@@ -3340,36 +3450,45 @@ std::string AuthForgeClient::SafeDiskSerial() const {
     std::wstring system(MAX_PATH, L'\0');
     const UINT length = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
     if (length == 0 || length >= system.size()) {
-      return "unavailable";
+      return done("unavailable");
     }
     system.resize(length);
     // WMIC is no longer installed by default on current Windows 11 builds;
     // the value is then "unavailable", as it was in 2.0.1.
-    return RunLegacyCommand(WideToUtf8(system) + "\\wbem\\WMIC.exe", {"diskdrive", "get", "serialnumber"});
+    return done(RunLegacyCommand(WideToUtf8(system) + "\\wbem\\WMIC.exe", {"diskdrive", "get", "serialnumber"},
+                                 std::chrono::seconds(10), &ranOutOfTime));
 #elif defined(__linux__)
     for (const char *path : {"/usr/bin/lsblk", "/bin/lsblk", "/usr/sbin/lsblk", "/sbin/lsblk"}) {
       if (access(path, X_OK) == 0) {
-        return RunLegacyCommand(path, {"-ndo", "SERIAL"});
+        return done(RunLegacyCommand(path, {"-ndo", "SERIAL"}, std::chrono::seconds(10), &ranOutOfTime));
       }
     }
-    return "unavailable";
+    return done("unavailable");
 #elif defined(__APPLE__)
     // The same command as before, read in another way: the data volume's
     // UUID from the whole report, not the report's first 256 characters.
-    return RunMacosStorageReport("/usr/sbin/system_profiler", {"SPStorageDataType"});
+    return done(RunMacosStorageReport("/usr/sbin/system_profiler", {"SPStorageDataType"}, std::chrono::seconds(10),
+                                      &ranOutOfTime));
 #else
-    return "disk-unavailable";
+    return done("disk-unavailable");
 #endif
   } catch (...) {
-    return "disk-unavailable";
+    ranOutOfTime = false;
+    return done("disk-unavailable");
   }
 }
 
 std::string AuthForgeClient::RunLegacyCommand(const std::string &program, const std::vector<std::string> &args,
-                                              std::chrono::milliseconds limit) {
+                                              std::chrono::milliseconds limit, bool *timedOut) {
+  if (timedOut != nullptr) {
+    *timedOut = false;
+  }
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
   const ProcessRun run = RunProcess(program, args, limit);
   if (run.timedOut) {
+    if (timedOut != nullptr) {
+      *timedOut = true;
+    }
     return "unavailable";
   }
   return LegacyCommandOutput(run.output, run.started, run.exitedZero);
@@ -3382,9 +3501,15 @@ std::string AuthForgeClient::RunLegacyCommand(const std::string &program, const 
 }
 
 std::string AuthForgeClient::RunMacosStorageReport(const std::string &program, const std::vector<std::string> &args,
-                                                   std::chrono::milliseconds limit) {
+                                                   std::chrono::milliseconds limit, bool *timedOut) {
+  if (timedOut != nullptr) {
+    *timedOut = false;
+  }
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
   const ProcessRun run = RunProcess(program, args, limit);
+  if (run.timedOut && timedOut != nullptr) {
+    *timedOut = true;
+  }
   if (run.timedOut || !run.started || (!run.exitedZero && run.output.empty())) {
     return "unavailable";
   }

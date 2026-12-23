@@ -13,7 +13,28 @@
 // The SDK keeps its JSON reader private; including the implementation file
 // here gives the test access to it for reading the vector fixture without
 // adding a JSON dependency.
+//
+// Before it, the system headers 3.2.0 read the network address and the
+// processor with: the test holds its own copy of those readers
+// (OldMacAddress, OldCpuInfo). On Windows winsock2.h has to come first.
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <intrin.h>
+#endif
+
 #include "../authforge_offline.cpp"
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <sys/types.h>
+#endif
+#if defined(__APPLE__)
+#include <net/if_dl.h>
+#include <sys/sysctl.h>
+#endif
 
 #include <openssl/sha.h>
 #include <sodium.h>
@@ -28,11 +49,13 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <utility>
@@ -66,6 +89,9 @@ struct HwidTestAccess {
   }
   static void SetMacAddress(std::function<std::string()> mac) { AuthForgeClient::HwidHooks().macAddress = std::move(mac); }
   static void SetDiskSerial(std::function<std::string()> disk) { AuthForgeClient::HwidHooks().diskSerial = std::move(disk); }
+  static void SetDiskTimedOut(std::function<bool()> timedOut) {
+    AuthForgeClient::HwidHooks().diskTimedOut = std::move(timedOut);
+  }
   static void ClearHooks() { AuthForgeClient::HwidHooks() = AuthForgeClient::HwidTestHooks(); }
   static Fields HwidReportFields(const std::string &source, const std::string &read, const std::string &reason,
                                  const std::string &address) {
@@ -84,6 +110,24 @@ struct HwidTestAccess {
   }
   static std::string RealMacAddress(const AuthForgeClient &client) { return client.SafeMacAddress(); }
   static std::string RealDiskSerial(const AuthForgeClient &client) { return client.SafeDiskSerial(); }
+  static std::string RealCpuInfo(const AuthForgeClient &client) { return client.SafeCpuInfo(); }
+  static std::string FirstLinkAddress(const std::vector<std::pair<bool, std::vector<unsigned char>>> &addresses) {
+    std::vector<AuthForgeClient::LinkAddress> list;
+    for (const auto &entry : addresses) {
+      AuthForgeClient::LinkAddress address;
+      address.loopback = entry.first;
+      address.bytes = entry.second;
+      list.push_back(address);
+    }
+    return AuthForgeClient::FirstLinkAddress(list);
+  }
+  static std::string LinuxMacAddressIn(const std::filesystem::path &netPath) {
+    return AuthForgeClient::LinuxMacAddressIn(netPath);
+  }
+  static std::string LinuxCpuInfo(const std::string &cpuinfo) { return AuthForgeClient::LinuxCpuInfo(cpuinfo); }
+  static std::string WindowsCpuInfo(const std::array<int, 4> &cpuid0, unsigned long processorType) {
+    return AuthForgeClient::WindowsCpuInfo(cpuid0, processorType);
+  }
   static void SetTransport(AuthForgeClient &client,
                            std::function<Response(const std::string &, const std::string &, long)> transport) {
     client.transport_ = std::move(transport);
@@ -92,16 +136,16 @@ struct HwidTestAccess {
     client.sleep_ = [](std::chrono::seconds) {};
   }
   static std::string RunLegacyCommand(const std::string &program, const std::vector<std::string> &args,
-                                      std::chrono::milliseconds limit) {
-    return AuthForgeClient::RunLegacyCommand(program, args, limit);
+                                      std::chrono::milliseconds limit, bool *timedOut = nullptr) {
+    return AuthForgeClient::RunLegacyCommand(program, args, limit, timedOut);
   }
   static std::string LegacyCommandOutput(const std::string &raw, bool started, bool exitedZero) {
     return AuthForgeClient::LegacyCommandOutput(raw, started, exitedZero);
   }
   static std::string MacosDiskInput(const std::string &report) { return AuthForgeClient::MacosDiskInput(report); }
   static std::string RunMacosStorageReport(const std::string &program, const std::vector<std::string> &args,
-                                           std::chrono::milliseconds limit) {
-    return AuthForgeClient::RunMacosStorageReport(program, args, limit);
+                                           std::chrono::milliseconds limit, bool *timedOut = nullptr) {
+    return AuthForgeClient::RunMacosStorageReport(program, args, limit, timedOut);
   }
   static bool IsUsableFallback(const std::string &mac, const std::string &disk) {
     return AuthForgeClient::IsUsableFallback(mac, disk);
@@ -1240,6 +1284,651 @@ void TestConcurrentUnusable() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The line on stderr is written after the HWID is decided, the accessors
+// never throw, a disk command that ran out of time decides nothing, and how
+// the network address and the processor are read
+// ---------------------------------------------------------------------------
+
+// A stand-in for an app's own stderr writer that puts the device ID on each
+// line: every write asks the client for its HWID and its source (not while
+// it is already asking, so that a line written by that question ends the
+// test with a failure and not with a full stack).
+class AskingBuffer : public std::streambuf {
+public:
+  std::function<void()> ask;
+  std::string text;
+
+protected:
+  int_type overflow(int_type ch) override {
+    if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+      text.push_back(traits_type::to_char_type(ch));
+      Ask();
+    }
+    return traits_type::not_eof(ch);
+  }
+  std::streamsize xsputn(const char *data, std::streamsize count) override {
+    text.append(data, static_cast<std::size_t>(count));
+    Ask();
+    return count;
+  }
+
+private:
+  void Ask() {
+    if (ask && !asking_) {
+      asking_ = true;
+      ask();
+      asking_ = false;
+    }
+  }
+  bool asking_ = false;
+};
+
+// The first use of the HWID with such a writer on std::cerr, on another
+// thread and with a deadline: a writer that waits for the lock the settling
+// call holds would hang for ever.
+void TestStderrWriterAsksForTheHwid() {
+  struct Path {
+    std::string name;
+    std::string mac;
+    std::string disk;
+    bool diskTimedOut;
+    std::string source;
+    std::string line;
+  };
+  const std::string refusal = "AuthForge: this machine has no usable device ID (" + UnusableWhy("no-file") +
+                              "); set hwidOverride. See " + kOverrideDocs + "\n";
+  const std::string undecided =
+      std::string("AuthForge: this machine has no usable device ID (the OS machine id could not be read (test: ") +
+      "no-file), the fallback fingerprint has no network address, and the disk command did not answer in time; the " +
+      "SDK reads again at the next call that needs the HWID); set hwidOverride. See " + kOverrideDocs + "\n";
+  const std::vector<Path> paths = {
+      {"fallback", kFakeMac, kFakeDisk, false, "legacy",
+       "AuthForge: could not read the OS machine id (test: no-file); using the legacy fingerprint as the HWID\n"},
+      {"refusal", "mac-unavailable", "empty", false, "unavailable", refusal},
+      {"disk command out of time", "mac-unavailable", "unavailable", true, "unavailable", undecided},
+  };
+  for (const Path &path : paths) {
+    const std::string label = "stderr writer/" + path.name;
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), path.mac, path.disk);
+    const bool timedOut = path.diskTimedOut;
+    HwidTestAccess::SetDiskTimedOut([timedOut]() { return timedOut; });
+    // Shared with the thread: it keeps them when it hangs and is left behind.
+    struct State {
+      std::unique_ptr<authforge::AuthForgeClient> client;
+      AskingBuffer buffer;
+      std::vector<std::pair<std::string, std::string>> seen;
+      // Whether the HWID was decided each time the writer had its answer.
+      std::vector<bool> decidedWhenSeen;
+      std::string hwid;
+      std::string source;
+      std::promise<void> done;
+    };
+    const auto state = std::make_shared<State>();
+    state->client = ReportClient();
+    State *raw = state.get();
+    state->buffer.ask = [raw]() {
+      raw->seen.emplace_back(raw->client->GetHwid(), raw->client->GetHwidSource());
+      raw->decidedWhenSeen.push_back(HwidTestAccess::Settled(*raw->client));
+    };
+    std::future<void> done = state->done.get_future();
+    std::streambuf *const before = std::cerr.rdbuf(&state->buffer);
+    std::thread worker([state]() {
+      state->hwid = state->client->GetHwid();
+      state->source = state->client->GetHwidSource();
+      state->done.set_value();
+    });
+    const bool finished = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    std::cerr.rdbuf(before);
+    Check(finished, label + ": the first use returns while the writer asks for the HWID (it hangs)");
+    if (!finished) {
+      worker.detach();
+      continue;
+    }
+    worker.join();
+    const std::string expected =
+        path.source == "legacy" ? LegacyHwid(*state->client, path.mac, path.disk) : std::string();
+    Check(state->hwid == expected && state->source == path.source,
+          label + ": GetHwid() and GetHwidSource() (got " + state->hwid + ", " + state->source + ")");
+    Check(state->buffer.text == path.line, label + ": the line, once (got " + state->buffer.text + ")");
+    Check(!state->seen.empty(), label + ": the writer asked");
+    for (const auto &seen : state->seen) {
+      Check(seen.first == expected && seen.second == path.source,
+            label + ": the writer got the decided value (got " + seen.first + ", " + seen.second + ")");
+    }
+    Check(HwidTestAccess::Settled(*state->client) == !path.diskTimedOut, label + ": decided, or left open by a timeout");
+    if (path.diskTimedOut) {
+      // Nothing is decided, so the writer's two questions each read again:
+      // they got in, past the lock of the call that wrote the line.
+      Check(machine.LateReads() == 2 + 2 * static_cast<int>(state->seen.size()),
+            label + ": the writer's questions read again (late reads: " + std::to_string(machine.LateReads()) + ")");
+    } else {
+      Check(std::find(state->decidedWhenSeen.begin(), state->decidedWhenSeen.end(), false) == state->decidedWhenSeen.end(),
+            label + ": the HWID was decided before the line was written");
+      Check(machine.LateReads() == 1, label + ": one late read (got " + std::to_string(machine.LateReads()) + ")");
+    }
+  }
+}
+
+// GetHwid() and GetHwidSource() are noexcept: when the settling throws they
+// answer "" and "unavailable", decide nothing, and the next call tries again.
+void TestAccessorsNeverThrow() {
+  FakeMachine machine(NoId("no-file"), GotId());
+  const auto throws = std::make_shared<std::atomic<int>>(2);
+  const auto lateReads = std::make_shared<std::atomic<int>>(0);
+  HwidTestAccess::SetMachineIdReader([throws, lateReads](bool late) -> MachineIdRead {
+    if (!late) {
+      return NoId("no-file");
+    }
+    ++*lateReads;
+    if (throws->fetch_sub(1) > 0) {
+      throw std::runtime_error("test: the read of the machine id threw");
+    }
+    return GotId();
+  });
+  CerrCapture stderrText;
+  const auto client = ReportClient();
+  const std::string *first = &client->GetHwid();
+  Check(first->empty() && !HwidTestAccess::Settled(*client), "accessors: GetHwid() is empty when the settling threw");
+  const std::string *source = &client->GetHwidSource();
+  Check(*source == "unavailable" && !HwidTestAccess::Settled(*client),
+        "accessors: GetHwidSource() is unavailable when the settling threw (got " + *source + ")");
+  Check(lateReads->load() == 2, "accessors: each call tried again");
+  const std::string &settled = client->GetHwid();
+  Check(settled == HwidTestAccess::HwidFromMachineId(kReportAppId, kFakeMachineId) && HwidTestAccess::Settled(*client) &&
+            client->GetHwidSource() == "machine-id" && lateReads->load() == 3,
+        "accessors: the next call decides (got " + settled + ")");
+  Check(first != &settled && first->empty() && *source == "unavailable",
+        "accessors: what the earlier calls returned is not the client's own string and does not change");
+  Check(stderrText.Text().empty(), "accessors: nothing is written (got " + stderrText.Text() + ")");
+
+  // Every other call passes the exception on or reports it; none decides.
+  *throws = 1000;
+  const auto other = ReportClient();
+  const auto requests = RecordRequests(*other);
+  Check(!other->Login("KEY-0000") && requests->empty() && !HwidTestAccess::Settled(*other),
+        "accessors: a Login() whose settling threw fails, sends nothing and decides nothing");
+}
+
+// A disk command that ran out of time is not a machine without a disk serial.
+void TestDiskTimeout(const std::string &helper) {
+  const std::string code = "hwid_override_required";
+  const std::string why =
+      "the OS machine id could not be read (test: no-file), the fallback fingerprint has no network address, and the "
+      "disk command did not answer in time; the SDK reads again at the next call that needs the HWID";
+  const std::string line = "AuthForge: this machine has no usable device ID (" + why + "); set hwidOverride. See " +
+                           kOverrideDocs + "\n";
+  const std::string message = code + ": this machine has no usable device ID: " + why +
+                              ". Set hwidOverride to an identifier you control. See " + kOverrideDocs;
+  // What the disk read gives, call after call; the last entry is repeated.
+  struct DiskRead {
+    std::string value;
+    bool timedOut;
+  };
+  const auto script = [](std::vector<DiskRead> reads) {
+    const auto at = std::make_shared<std::size_t>(0);
+    const auto current = std::make_shared<DiskRead>();
+    HwidTestAccess::SetDiskSerial([reads, at, current]() {
+      *current = reads[(std::min)(*at, reads.size() - 1)];
+      ++*at;
+      return current->value;
+    });
+    HwidTestAccess::SetDiskTimedOut([current]() { return current->timedOut; });
+    return at;
+  };
+  const FileSigner signer;
+  const std::string boundFile = signer.File("{\"mode\":\"bound\",\"hwids\":[\"seat-1\"]}");
+  const std::string anyFile = signer.File("{\"mode\":\"any\"}");
+  const auto signedClient = [&signer]() {
+    return std::make_unique<authforge::AuthForgeClient>(kReportAppId, "", signer.PublicKey(),
+                                                        authforge::OnlineHeartbeat::Off, 900, "http://127.0.0.1:9");
+  };
+
+  {
+    // Out of time for every call but the last: each call is refused and
+    // reads again; then a serial gives the fingerprint 3.2.0 computed.
+    const std::string label = "disk timeout/then a serial";
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), "mac-unavailable");
+    const auto reads = script({{"unavailable", true}, {"unavailable", true}, {"unavailable", true},
+                               {"unavailable", true}, {"unavailable", true}, {"unavailable", true},
+                               {"WD-WCC4N0123456", false}});
+    CerrCapture stderrText;
+    const auto client = signedClient();
+    const auto requests = RecordRequests(*client);
+    const std::string *hwid = &client->GetHwid();
+    Check(hwid->empty() && !HwidTestAccess::Settled(*client), label + ": GetHwid() is empty and nothing is decided");
+    Check(stderrText.Text() == line, label + ": one line (got " + stderrText.Text() + ")");
+    Check(client->GetHwidSource() == "unavailable" && !HwidTestAccess::Settled(*client), label + ": GetHwidSource()");
+    Check(!client->Login("KEY-0000"), label + ": Login() fails");
+    const std::optional<authforge::AuthForgeFailure> failure = client->GetLastFailure();
+    Check(failure.has_value() && failure->code == code && failure->message == message,
+          label + ": Login()'s failure (got " + (failure.has_value() ? failure->message : std::string("none")) + ")");
+    const authforge::ValidateLicenseResult validated = client->ValidateLicense("KEY-0000");
+    Check(!validated.valid && validated.errorCode == code && validated.errorMessage == message, label + ": ValidateLicense()");
+    std::string what;
+    Check(ThrownCode([&]() { client->CreateActivationRequest(); }, &what) == code && what == message,
+          label + ": CreateActivationRequest() throws the code");
+    const authforge::VerifyLicenseFileResult bound = client->VerifyLicenseFile(boundFile);
+    Check(!bound.ok && bound.error == "hwid_mismatch", label + ": a bound file is hwid_mismatch (got " + bound.error + ")");
+    Check(requests->empty() && !HwidTestAccess::Settled(*client), label + ": nothing sent, nothing decided");
+    Check(*reads == 6 && machine.LateReads() == 6, label + ": each call read the machine id and the disk again");
+    Check(stderrText.Text() == line, label + ": the line is written once per client (got " + stderrText.Text() + ")");
+    // The seventh read gives a serial.
+    Check(!client->Login("KEY-0000") && requests->size() == 1, label + ": the next Login() is sent");
+    Check(HwidTestAccess::Settled(*client) && client->GetHwidSource() == "legacy" &&
+              client->GetHwid() == LegacyHwid(*client, "mac-unavailable", "WD-WCC4N0123456"),
+          label + ": decided on 3.2.0's fingerprint of that serial (got " + client->GetHwid() + ")");
+    Check(requests->size() == 1 && requests->front().second.find("\"hwid\":\"" + client->GetHwid() + "\"") != std::string::npos &&
+              requests->front().second.find("\"hwidFallbackAddress\":\"none\"") != std::string::npos,
+          label + ": the request carries it");
+    Check(hwid->empty() && hwid != &client->GetHwid(), label + ": the string an undecided call returned stays empty");
+    Check(stderrText.Warnings() == 1 && *reads == 7, label + ": the fallback warning follows, and nothing is read again");
+    client->GetHwid();
+    client->Login("KEY-0000");
+    Check(*reads == 7 && machine.LateReads() == 7, label + ": decided for the life of the client");
+  }
+  {
+    // A bound file while the disk command is out of time: the code, not
+    // "another device".
+    const std::string label = "disk timeout/files";
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), "000000000000");
+    script({{"unavailable", true}});
+    CerrCapture stderrText;
+    const auto client = signedClient();
+    Check(!client->LoginFromFile(boundFile), label + ": LoginFromFile() refuses a bound file");
+    const std::optional<authforge::AuthForgeFailure> failure = client->GetLastFailure();
+    Check(failure.has_value() && failure->reason == "offline_login_failed" && failure->code == code &&
+              failure->message == message,
+          label + ": with the code (got " + (failure.has_value() ? failure->message : std::string("none")) + ")");
+    Check(client->LoginFromFile(anyFile) && !HwidTestAccess::Settled(*client), label + ": a file for any device logs in");
+  }
+  {
+    const std::string label = "disk timeout/then no output";
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), "mac-unavailable");
+    script({{"unavailable", true}, {"empty", false}});
+    CerrCapture stderrText;
+    const auto client = ReportClient();
+    Check(client->GetHwid().empty() && !HwidTestAccess::Settled(*client), label + ": undecided after the timeout");
+    Check(client->GetHwid().empty() && HwidTestAccess::Settled(*client) && client->GetHwidSource() == "unavailable",
+          label + ": decided as a machine without a usable device ID");
+    Check(stderrText.Text() == line + "AuthForge: this machine has no usable device ID (" + UnusableWhy("no-file") +
+                                   "); set hwidOverride. See " + kOverrideDocs + "\n",
+          label + ": the two lines (got " + stderrText.Text() + ")");
+  }
+  {
+    const std::string label = "disk timeout/then the machine id";
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), "mac-unavailable");
+    script({{"unavailable", true}});
+    const auto lates = std::make_shared<int>(0);
+    HwidTestAccess::SetMachineIdReader([lates](bool late) { return late && ++*lates >= 2 ? GotId() : NoId("no-file"); });
+    CerrCapture stderrText;
+    const auto client = ReportClient();
+    Check(client->GetHwidSource() == "unavailable" && !HwidTestAccess::Settled(*client), label + ": undecided first");
+    Check(client->GetHwidSource() == "machine-id" &&
+              client->GetHwid() == HwidTestAccess::HwidFromMachineId(kReportAppId, kFakeMachineId),
+          label + ": the machine id is read first at the next call");
+    Check(HwidTestAccess::HwidReport(*client) == Fields{{"hwidSource", "machine-id"}, {"hwidRead", "late"}}, label + ": reported as late");
+  }
+  {
+    // With a network address the fingerprint is used at once, with the word
+    // "unavailable" as its disk input: what 3.2.0 did.
+    const std::string label = "disk timeout/with a network address";
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), kFakeMac);
+    const auto reads = script({{"unavailable", true}});
+    CerrCapture stderrText;
+    const auto client = ReportClient();
+    Check(client->GetHwid() == LegacyHwid(*client, kFakeMac, "unavailable") && HwidTestAccess::Settled(*client) &&
+              client->GetHwidSource() == "legacy",
+          label + ": 3.2.0's fingerprint at once (got " + client->GetHwid() + ")");
+    client->GetHwid();
+    Check(*reads == 1 && machine.LateReads() == 1 && stderrText.Warnings() == 1 &&
+              stderrText.Text().find("no usable device ID") == std::string::npos,
+          label + ": one read, the fallback warning only");
+  }
+  {
+    // Not out of time: a command that is not there or printed nothing is a
+    // missing disk input for good.
+    const std::string label = "disk timeout/not a timeout";
+    FakeMachine machine(NoId("no-file"), NoId("no-file"), "mac-unavailable", "unavailable");
+    const auto client = ReportClient();
+    CerrCapture stderrText;
+    Check(client->GetHwid().empty() && HwidTestAccess::Settled(*client) && client->GetHwidSource() == "unavailable",
+          label + ": decided at once");
+  }
+
+  // The command runners say when the deadline passed, and only then.
+  for (const bool macos : {false, true}) {
+    const std::string label = std::string("disk timeout/") + (macos ? "storage report runner" : "legacy runner");
+    const auto run = [macos, &helper](const std::string &program, const std::vector<std::string> &args, int seconds,
+                                      bool *timedOut) {
+      return macos ? HwidTestAccess::RunMacosStorageReport(program, args, std::chrono::seconds(seconds), timedOut)
+                   : HwidTestAccess::RunLegacyCommand(program, args, std::chrono::seconds(seconds), timedOut);
+    };
+    bool timedOut = false;
+    Check(run(helper, {Hex("serial\n"), "0", "1", "8"}, 1, &timedOut) == "unavailable" && timedOut,
+          label + ": past the deadline is unavailable and marked as out of time");
+    timedOut = true;
+    Check(run(helper + "-missing", {}, 10, &timedOut) == "unavailable" && !timedOut, label + ": a missing program is not");
+    timedOut = true;
+    Check(run(helper, {"-", "3"}, 10, &timedOut) == "unavailable" && !timedOut, label + ": a failed run is not");
+    timedOut = true;
+    Check(run(helper, {"-", "0"}, 10, &timedOut) == "empty" && !timedOut, label + ": no output is not");
+    timedOut = true;
+    run(helper, {Hex("serial\n"), "0"}, 10, &timedOut);
+    Check(!timedOut, label + ": a run in time is not");
+  }
+}
+
+// 3.2.0's readers of the network address and of the processor, verbatim
+// (with its helpers), for the machine the test runs on.
+std::string OldTrim(const std::string &value) {
+  std::size_t start = 0;
+  while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start])) != 0) {
+    ++start;
+  }
+  std::size_t end = value.size();
+  while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+    --end;
+  }
+  return value.substr(start, end - start);
+}
+
+std::string OldToLower(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return value;
+}
+
+std::string OldMacAddress() {
+#ifdef _WIN32
+  ULONG size = 0;
+  if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, nullptr, &size) != ERROR_BUFFER_OVERFLOW) {
+    return "mac-unavailable";
+  }
+  std::vector<unsigned char> buffer(size);
+  auto *addresses = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buffer.data());
+  const ULONG result = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr, addresses, &size);
+  if (result != NO_ERROR) {
+    return "mac-unavailable";
+  }
+  for (IP_ADAPTER_ADDRESSES *entry = addresses; entry != nullptr; entry = entry->Next) {
+    if (entry->PhysicalAddressLength == 0) {
+      continue;
+    }
+    std::ostringstream oss;
+    for (ULONG i = 0; i < entry->PhysicalAddressLength; ++i) {
+      oss << std::hex << std::nouppercase;
+      oss.width(2);
+      oss.fill('0');
+      oss << static_cast<int>(entry->PhysicalAddress[i]);
+    }
+    const std::string mac = oss.str();
+    if (!mac.empty()) {
+      return mac;
+    }
+  }
+  return "mac-unavailable";
+#elif defined(__linux__)
+  namespace fs = std::filesystem;
+  const fs::path netPath("/sys/class/net");
+  if (!fs::exists(netPath)) {
+    return "mac-unavailable";
+  }
+  for (const auto &entry : fs::directory_iterator(netPath)) {
+    const fs::path addressPath = entry.path() / "address";
+    if (!fs::exists(addressPath)) {
+      continue;
+    }
+    std::ifstream file(addressPath);
+    std::string mac;
+    std::getline(file, mac);
+    mac = OldToLower(OldTrim(mac));
+    mac.erase(std::remove(mac.begin(), mac.end(), ':'), mac.end());
+    if (!mac.empty() && mac != "000000000000") {
+      return mac;
+    }
+  }
+  return "mac-unavailable";
+#elif defined(__APPLE__)
+  struct ifaddrs *ifaddr = nullptr;
+  if (getifaddrs(&ifaddr) != 0 || ifaddr == nullptr) {
+    return "mac-unavailable";
+  }
+
+  std::string mac = "mac-unavailable";
+  for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+    if (ifa->ifa_addr == nullptr || (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
+      continue;
+    }
+    if (ifa->ifa_addr->sa_family != AF_LINK) {
+      continue;
+    }
+    auto *sdl = reinterpret_cast<sockaddr_dl *>(ifa->ifa_addr);
+    const unsigned char *base = reinterpret_cast<const unsigned char *>(LLADDR(sdl));
+    if (sdl->sdl_alen <= 0) {
+      continue;
+    }
+    std::ostringstream oss;
+    for (int i = 0; i < sdl->sdl_alen; ++i) {
+      oss << std::hex << std::nouppercase;
+      oss.width(2);
+      oss.fill('0');
+      oss << static_cast<int>(base[i]);
+    }
+    mac = oss.str();
+    if (!mac.empty()) {
+      break;
+    }
+  }
+  freeifaddrs(ifaddr);
+  return mac;
+#else
+  return "mac-unavailable";
+#endif
+}
+
+std::string OldCpuInfo() {
+#ifdef _WIN32
+  char vendor[13] = {};
+#if defined(_M_IX86) || defined(_M_X64)
+  int cpuInfo[4] = {0, 0, 0, 0};
+  __cpuid(cpuInfo, 0);
+  std::memcpy(vendor + 0, &cpuInfo[1], 4);
+  std::memcpy(vendor + 4, &cpuInfo[3], 4);
+  std::memcpy(vendor + 8, &cpuInfo[2], 4);
+#else
+  std::memcpy(vendor, "unknown", 7);
+#endif
+
+  SYSTEM_INFO sysInfo;
+  GetSystemInfo(&sysInfo);
+  std::ostringstream oss;
+  oss << vendor << "-" << static_cast<unsigned long>(sysInfo.dwProcessorType);
+  return oss.str();
+#elif defined(__linux__)
+  std::ifstream cpuFile("/proc/cpuinfo");
+  if (!cpuFile.is_open()) {
+    return "cpu-unavailable";
+  }
+  std::string line;
+  while (std::getline(cpuFile, line)) {
+    if (line.rfind("model name", 0) == 0 || line.rfind("Hardware", 0) == 0 || line.rfind("Processor", 0) == 0) {
+      const std::size_t pos = line.find(':');
+      if (pos != std::string::npos) {
+        return OldTrim(line.substr(pos + 1));
+      }
+    }
+  }
+  cpuFile.clear();
+  cpuFile.seekg(0, std::ios::beg);
+  std::ostringstream all;
+  all << cpuFile.rdbuf();
+  const std::string compact = OldJoinAndCompactWhitespace(all.str());
+  return compact.empty() ? "cpu-unavailable" : compact.substr(0, std::min<std::size_t>(compact.size(), 256));
+#elif defined(__APPLE__)
+  std::array<char, 256> buffer{};
+  std::size_t size = buffer.size();
+  if (sysctlbyname("machdep.cpu.brand_string", buffer.data(), &size, nullptr, 0) == 0 && size > 1) {
+    return std::string(buffer.data());
+  }
+  size = buffer.size();
+  if (sysctlbyname("hw.model", buffer.data(), &size, nullptr, 0) == 0 && size > 1) {
+    return std::string(buffer.data());
+  }
+  return "cpu-unavailable";
+#else
+  return "cpu-unavailable";
+#endif
+}
+
+// A directory shaped like /sys/class/net: one folder per interface with an
+// "address" file (no file when the text is "(none)").
+using Interfaces = std::vector<std::pair<std::string, std::string>>;
+
+class FakeNetFolder {
+public:
+  explicit FakeNetFolder(const Interfaces &interfaces)
+      : path_(std::filesystem::temp_directory_path() /
+              ("authforge-net-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+    std::filesystem::create_directories(path_);
+    for (const auto &entry : interfaces) {
+      std::filesystem::create_directories(path_ / entry.first);
+      if (entry.second != "(none)") {
+        std::ofstream file(path_ / entry.first / "address", std::ios::binary);
+        file << entry.second;
+      }
+    }
+  }
+  ~FakeNetFolder() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+  FakeNetFolder(const FakeNetFolder &) = delete;
+  FakeNetFolder &operator=(const FakeNetFolder &) = delete;
+  const std::filesystem::path &Path() const { return path_; }
+  // The interface the directory lists first.
+  std::string First() const {
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      return entry.path().filename().string();
+    }
+    return "";
+  }
+
+private:
+  std::filesystem::path path_;
+};
+
+// How the network address and the processor of the fingerprint are read:
+// which one is taken, and its text. A change to any of this changes the
+// HWID of every machine on the fallback.
+void TestFingerprintInputs() {
+  using Link = std::pair<bool, std::vector<unsigned char>>;
+  // Windows and macOS: the first address that is not a loopback's and has bytes.
+  Check(HwidTestAccess::FirstLinkAddress({}) == "mac-unavailable", "address: none listed is mac-unavailable");
+  Check(HwidTestAccess::FirstLinkAddress({Link{false, {}}, Link{true, {1, 2, 3, 4, 5, 6}}}) == "mac-unavailable",
+        "address: no bytes and loopback only is mac-unavailable");
+  Check(HwidTestAccess::FirstLinkAddress({Link{false, {}},
+                                         Link{true, {0xde, 0xad, 0xbe, 0xef, 0x00, 0x01}},
+                                         Link{false, {0x00, 0x1A, 0x2B, 0xC3, 0xD4, 0x0F}},
+                                         Link{false, {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}}}) == "001a2bc3d40f",
+        "address: the first that is not a loopback's and has bytes, lower-case hex, two digits a byte, no separators");
+  Check(HwidTestAccess::FirstLinkAddress({Link{false, {0, 0, 0, 0, 0, 0}}, Link{false, {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}}}) ==
+            "000000000000",
+        "address: a first address of zeros is taken as it is");
+  Check(HwidTestAccess::FirstLinkAddress({Link{false, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0}}}) == "00000000000000e0",
+        "address: every byte of a longer address");
+  Check(HwidTestAccess::FirstLinkAddress({Link{false, {0x02}}}) == "02", "address: a one-byte address");
+
+  // Linux: the folder of interfaces.
+  {
+    const FakeNetFolder onlyLoopback(Interfaces{{"lo", "00:00:00:00:00:00\n"}});
+    Check(HwidTestAccess::LinuxMacAddressIn(onlyLoopback.Path()) == "mac-unavailable",
+          "linux address: only the loopback's zeros is mac-unavailable");
+    const FakeNetFolder container(Interfaces{{"lo", "00:00:00:00:00:00\n"}, {"eth0", "02:42:AC:11:00:0f\n"}});
+    Check(HwidTestAccess::LinuxMacAddressIn(container.Path()) == "0242ac11000f",
+          "linux address: the loopback's zeros are passed over; lower case, no colons, no line end (got " +
+              HwidTestAccess::LinuxMacAddressIn(container.Path()) + ")");
+    const FakeNetFolder odd(Interfaces{{"bonding_masters", "(none)"}, {"tun0", ""}, {"sit0", "  \n"}, {"wlan0", " A4:B1:C2:D3:E4:F5 \r\n"}});
+    Check(HwidTestAccess::LinuxMacAddressIn(odd.Path()) == "a4b1c2d3e4f5",
+          "linux address: no file, an empty file and a blank one are passed over; the text is trimmed");
+    const FakeNetFolder longer(Interfaces{{"ib0", "80:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:01\n"}});
+    Check(HwidTestAccess::LinuxMacAddressIn(longer.Path()) == "8000000000000000000000000000000000000001",
+          "linux address: a longer address whole");
+    const FakeNetFolder zerosOfAnotherLength(Interfaces{{"tunl0", "00:00:00:00\n"}});
+    Check(HwidTestAccess::LinuxMacAddressIn(zerosOfAnotherLength.Path()) == "00000000",
+          "linux address: only twelve zeros are passed over");
+    // Several real ones: the first the directory lists, which is not the
+    // first by name on the file systems Linux uses (the test says which it
+    // was, so a run shows whether the order could tell the two apart).
+    std::vector<std::pair<std::string, std::string>> many;
+    for (int i = 10; i < 42; ++i) {
+      many.emplace_back("eth" + std::to_string(i), "02:00:00:00:00:" + std::to_string(i) + "\n");
+    }
+    const FakeNetFolder several(many);
+    const std::string firstListed = several.First();
+    Check(firstListed.size() == 5 && HwidTestAccess::LinuxMacAddressIn(several.Path()) == "0200000000" + firstListed.substr(3),
+          "linux address: of several, the first the directory lists (" + firstListed + ", got " +
+              HwidTestAccess::LinuxMacAddressIn(several.Path()) + ")");
+    std::cout << "of 32 interfaces in a folder the directory lists " << firstListed << " first\n";
+    Check(HwidTestAccess::LinuxMacAddressIn(several.Path() / "missing") == "mac-unavailable",
+          "linux address: no such directory is mac-unavailable");
+  }
+
+  // Linux: the processor, from the text of /proc/cpuinfo.
+  const std::string x86 = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 26\nmodel\t\t: 68\n"
+                          "model name\t: AMD Ryzen 9 9950X3D 16-Core Processor  \nstepping\t: 0\n\n"
+                          "processor\t: 1\nmodel name\t: Another Name\n";
+  Check(HwidTestAccess::LinuxCpuInfo(x86) == "AMD Ryzen 9 9950X3D 16-Core Processor",
+        "linux processor: the first \"model name\" line, trimmed; \"processor : 0\" is not one (got " +
+            HwidTestAccess::LinuxCpuInfo(x86) + ")");
+  Check(HwidTestAccess::LinuxCpuInfo("processor\t: 0\nBogoMIPS\t: 38.40\nHardware\t: BCM2835\nmodel name\t: ARMv7\n") == "BCM2835",
+        "linux processor: \"Hardware\" counts, and the first of the three wins");
+  Check(HwidTestAccess::LinuxCpuInfo("Processor\t: AArch64 Processor rev 4 (aarch64)\nHardware : Qualcomm\n") ==
+            "AArch64 Processor rev 4 (aarch64)",
+        "linux processor: \"Processor\" with a capital counts");
+  Check(HwidTestAccess::LinuxCpuInfo("model name without a colon\nmodel name: a: b \n") == "a: b",
+        "linux processor: a line without a colon is passed over; the value is everything after the first colon");
+  Check(HwidTestAccess::LinuxCpuInfo("processor\t: 0\n  cpu MHz\t: 3000.000\n") == "processor : 0 cpu MHz : 3000.000",
+        "linux processor: without such a line, the text with its white space compacted");
+  Check(HwidTestAccess::LinuxCpuInfo(std::string(300, 'x') + "\n") == std::string(256, 'x'),
+        "linux processor: at most 256 characters of it");
+  Check(HwidTestAccess::LinuxCpuInfo("") == "cpu-unavailable" && HwidTestAccess::LinuxCpuInfo(" \n\t\n") == "cpu-unavailable",
+        "linux processor: an empty text is cpu-unavailable");
+
+  // Windows: the vendor of CPUID leaf 0 and the processor type.
+  const auto registers = [](const char *vendor) {
+    std::array<int, 4> cpuid0{};
+    cpuid0[0] = 0x20;
+    std::memcpy(&cpuid0[1], vendor + 0, 4);
+    std::memcpy(&cpuid0[3], vendor + 4, 4);
+    std::memcpy(&cpuid0[2], vendor + 8, 4);
+    return cpuid0;
+  };
+  Check(HwidTestAccess::WindowsCpuInfo(registers("GenuineIntel"), 8664) == "GenuineIntel-8664",
+        "windows processor: EBX, EDX, ECX, a hyphen and the type in decimal (got " +
+            HwidTestAccess::WindowsCpuInfo(registers("GenuineIntel"), 8664) + ")");
+  Check(HwidTestAccess::WindowsCpuInfo(registers("AuthenticAMD"), 586) == "AuthenticAMD-586", "windows processor: another vendor and type");
+
+  // This machine: what the SDK reads is what 3.2.0's code reads.
+  HwidTestAccess::ClearHooks();
+  const auto client = ReportClient("unused");
+  const std::string mac = HwidTestAccess::RealMacAddress(*client);
+  const std::string cpu = HwidTestAccess::RealCpuInfo(*client);
+  Check(mac == OldMacAddress(), "address: this machine's is what 3.2.0 read (got " + mac + ", 3.2.0 " + OldMacAddress() + ")");
+  Check(cpu == OldCpuInfo(), "processor: this machine's is what 3.2.0 read (got " + cpu + ", 3.2.0 " + OldCpuInfo() + ")");
+  Check(!cpu.empty() && cpu != "cpu-unavailable", "processor: this machine has one (got " + cpu + ")");
+  // A run on a machine whose network address is known (a container started
+  // with one, or with no network) says what the SDK has to read there.
+  if (const char *expected = std::getenv("AUTHFORGE_TEST_EXPECT_MAC")) {
+    Check(mac == expected, std::string("address: this machine's is the expected one (got ") + mac + ", expected " + expected + ")");
+    if (mac == expected) {
+      std::cout << "address on this machine is the expected " << expected << "\n";
+    }
+  }
+  std::cout << "fingerprint inputs on this machine: address " << (mac == "mac-unavailable" ? mac : std::string("found"))
+            << ", processor \"" << cpu << "\"\n";
+}
+
 #if defined(__APPLE__)
 std::string RealIoregOutput() {
   FILE *pipe = popen("/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null", "r");
@@ -1321,6 +2010,12 @@ int main(int argc, char **argv) {
     std::cout << "checked " << unusableCases << " network address and disk input cases\n";
     TestUnusableClient();
     TestConcurrentUnusable();
+    TestStderrWriterAsksForTheHwid();
+    TestAccessorsNeverThrow();
+    if (argc > 2) {
+      TestDiskTimeout(argv[2]);
+    }
+    TestFingerprintInputs();
 
     // Any 32-byte key is accepted by the constructor; no network is used.
     const std::string appId = "hwid-live-test-app";

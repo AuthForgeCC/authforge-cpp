@@ -754,7 +754,7 @@ VerifyLicenseFileResult AuthForgeClient::VerifyLicenseFile(const std::string &pa
     return result;
   }
   // Empty on a machine without a usable device ID: a bound file is hwid_mismatch.
-  return authforge::VerifyLicenseFile(text, appId_, publicKeys_, SettledHwid(), nowEpochMs);
+  return authforge::VerifyLicenseFile(text, appId_, publicKeys_, HwidOrEmpty(), nowEpochMs);
 }
 
 bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
@@ -767,11 +767,14 @@ bool AuthForgeClient::LoginFromFile(const std::string &pathOrText) {
   }
   // The HWID is empty on a machine without a usable device ID: a file for
   // any device verifies as everywhere, and a file bound to devices does not.
-  const VerifyLicenseFileResult result = authforge::VerifyLicenseFile(text, appId_, publicKeys_, SettledHwid(), 0);
+  std::string notSettled;
+  const VerifyLicenseFileResult result =
+      authforge::VerifyLicenseFile(text, appId_, publicKeys_, HwidOrEmpty(&notSettled), 0);
   if (!result.ok) {
-    if (result.error == "hwid_mismatch" && !hwidUnusable_.empty()) {
+    const bool settled = hwidSettled_.load(std::memory_order_acquire);
+    if (result.error == "hwid_mismatch" && (!notSettled.empty() || (settled && !hwidUnusable_.empty()))) {
       // Not another device: no device ID at all. Say what to change.
-      const AuthForgeError exc = HwidOverrideRequired();
+      const AuthForgeError exc = HwidOverrideRequired(notSettled.empty() ? hwidUnusable_ : notSettled);
       Fail("offline_login_failed", &exc, false);
       return false;
     }
